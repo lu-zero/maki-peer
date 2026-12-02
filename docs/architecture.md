@@ -96,8 +96,8 @@ Details are in the [Grok](../grok/README.md) page.
 Vibe appends the note at a turn start and to the next tool result. The
 `pre_agent` hook claims the inbox when a turn begins, including one that
 starts an idle session, and `post_tool` claims it after a tool call. Mail
-that arrives while the session is idle waits for the next turn and can
-expire after 300 seconds. The hook text is cut at 9,000 characters. Details
+that arrives while the session is idle waits for the next turn and expires
+an hour later. The hook text is cut at 9,000 characters. Details
 are in the [Vibe](../vibe/README.md) page and in
 [vibe/upstream-issue.md](../vibe/upstream-issue.md), the request the
 `pre_agent` turn-start hook answers.

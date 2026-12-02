@@ -5,8 +5,8 @@ short observations with Maki, OpenCode, Grok, and Claude Code on the same
 machine. Mail is claimed in `pre_agent` at a turn start or in `post_tool` after
 a tool call, and appended to that context. A turn that starts while the session
 is idle now sees its mail. A hook still cannot start a turn, so mail that
-arrives after the session goes idle waits for the next turn and can expire
-after 300 seconds.
+arrives after the session goes idle waits for the next turn, and it is lost
+if no turn comes within the hour it lives.
 
 On Vibe 3.0.4 the hook types were only `post_agent`, `pre_tool`, and
 `post_tool`, so mail could only reach a turn that was already running. Vibe

@@ -96,7 +96,7 @@ arrives mid-turn still attaches before the next turn. The hook text is cut at
 
 `post_agent` marks the session idle and prints nothing. That hook cannot
 attach text. Mail that arrives while the session is idle waits for the next
-turn's `pre_agent` claim, and it expires after 300 seconds if no turn comes.
+turn's `pre_agent` claim, and it expires an hour later if no turn comes.
 
 `pre_agent` and `pre_tool` mark the session working and record the project
 directory from the hook payload. Until that payload has been seen, the

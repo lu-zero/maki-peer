@@ -4,7 +4,16 @@ export const ORIGIN_HOST = "opencode"
 export const POLL_MS = 500
 export const OWNER_REFRESH_MS = 2000
 export const OWNER_STALE_SECONDS = 15
-export const MESSAGE_TTL_SECONDS = 300
+
+/**
+ * How long a message waits for its session. Five minutes is shorter than the
+ * pause a human takes between two turns, and Vibe and Grok cannot start a
+ * turn on an idle session, so the notes they never read were dropped; an
+ * hour outlives the pause. A session that is really gone is not queued to,
+ * and its inbox goes with its record in a sweep, so the longer wait costs
+ * nothing.
+ */
+export const MESSAGE_TTL_SECONDS = 3600
 export const MAX_INBOX = 100
 export const MAX_BODY_BYTES = 262144
 export const MAX_RECORD_BYTES = MAX_BODY_BYTES + 4096

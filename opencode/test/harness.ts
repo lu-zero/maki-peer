@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { PeerRegistry } from "../src/peer.js"
 import { receiveOnce, type DeliveryOutcome } from "../src/receive.js"
 import { Spool } from "../src/spool.js"
-import type { PeerMessage } from "../src/protocol.js"
+import { MESSAGE_TTL_SECONDS, type PeerMessage } from "../src/protocol.js"
 
 export type Delivered = { sessionID: string; text: string }
 
@@ -84,7 +84,7 @@ export function makiRecord(input: {
     ...(input.session ? { session: input.session } : {}),
     ...(input.origin ? { origin: { host: input.origin } } : {}),
     created: now,
-    expires: now + (input.ttl ?? 300),
+    expires: now + (input.ttl ?? MESSAGE_TTL_SECONDS),
   }
 }
 
