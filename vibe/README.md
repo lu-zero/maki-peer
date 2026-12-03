@@ -112,7 +112,8 @@ honoured only when `origin.host` is `vibe`. A message from
 A Vibe address that names a session this host no longer runs is dropped.
 
 The server learns its session from `PLUGIN_DATA`, which Vibe sets to
-`<session storage>/plugins/data/<session-id>/maki-peer` for a bound session.
+`<session storage>/plugins/data/<session-id>/maki-peer` for a bound session,
+or `<storage>/plugin-data/<session-id>/maki-peer` in newer Vibes.
 The default storage root is `~/.vibe/logs/session`, or
 `MISTRAL_VIBE_SESSION_ROOT` when that is set. A hook whose stdin names a
 different session does not publish and does not take mail.

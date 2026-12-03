@@ -20,16 +20,20 @@ export function isSessionId(value: string): boolean {
   return SESSION_ID.test(value) && validId(value)
 }
 
+/** The directories Vibe roots a session's plugin data under. */
+const SESSION_DATA_ROOTS = ["data", "plugin-data"]
+
 /**
  * The session a bound plugin belongs to.
  *
  * `PLUGIN_DATA` for a bound session is
- * `<storage>/plugins/data/<session-id>/<plugin>`. The `data` directory is
- * what makes this the per-session root. The install-wide plugin-data
- * directory does not have that parent, and it is not a session id.
+ * `<storage>/plugins/data/<session-id>/<plugin>`, or, in newer Vibes,
+ * `<storage>/plugin-data/<session-id>/<plugin>`. The root directory is what
+ * makes this the per-session root; the install-wide plugin directory does
+ * not have one, and its last segment is not a session id.
  */
 export function sessionIdFromPluginData(pluginData: string): string | undefined {
-  if (basename(dirname(dirname(pluginData))) !== "data") return undefined
+  if (!SESSION_DATA_ROOTS.includes(basename(dirname(dirname(pluginData))))) return undefined
   const sessionId = basename(dirname(pluginData))
   return isSessionId(sessionId) ? sessionId : undefined
 }

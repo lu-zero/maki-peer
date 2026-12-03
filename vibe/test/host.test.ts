@@ -48,6 +48,7 @@ describe("session identity", () => {
   test("reads the session id from the per-session data directory", () => {
     const box = layout("Abc-9")
     expect(sessionIdFromPluginData(box.pluginData)).toBe("Abc-9")
+    expect(sessionIdFromPluginData(join(box.root, "plugin-data", "Abc-9", "maki-peer"))).toBe("Abc-9")
     expect(sessionIdFromPluginData(join(box.root, "plugin-data", "maki-peer"))).toBeUndefined()
   })
 
