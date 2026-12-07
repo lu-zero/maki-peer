@@ -90,8 +90,10 @@ Details are in the [OpenCode](../opencode/README.md) page.
 
 Grok attaches the note at a turn boundary: to the tool result after a tool
 call, or as context when a turn stops. Mail that arrives while the session
-is idle waits for the next turn. The hook text is cut at 9,000 characters.
-Details are in the [Grok](../grok/README.md) page.
+is idle waits for the next turn. A hook carries at most 9,000 characters.
+A note that does not fit waits for the next hook, and a longer note is split
+across hooks. The user sees a short hook annotation. The model reads the
+full text. Details are in the [Grok](../grok/README.md) page.
 
 Vibe appends the note at a turn start and to the next tool result. The
 `pre_agent` hook claims the inbox when a turn begins, including one that

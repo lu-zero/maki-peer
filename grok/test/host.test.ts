@@ -7,7 +7,7 @@ import { encodeMessage, LineReader } from "../src/frame.ts"
 import { messageRecord } from "../src/shared/peer.ts"
 import { parseOwner } from "../src/shared/protocol.ts"
 import { Spool } from "../src/shared/spool.ts"
-import { handleEvent, hookReply } from "../src/handle.ts"
+import { handleEvent, hookReply, packDelivery, type DeliveryNote } from "../src/handle.ts"
 import { runtimeDir, spoolRootFromEnv } from "../src/paths.ts"
 import { readSummary } from "../src/summary.ts"
 import { appendPending, peerIdOf, saveState, takePending, type SessionState } from "../src/state.ts"
@@ -231,11 +231,65 @@ describe("delivery", () => {
     expect(existsSync(join(spool.inboxPath(peer), "m-gone.json"))).toBe(false)
   })
 
-  test("a long delivery is cut under the hook cap", () => {
-    const reply = hookReply("Stop", ["x".repeat(9001)])
-    const parsed = JSON.parse(reply) as { hookSpecificOutput: { additionalContext: string } }
-    expect(parsed.hookSpecificOutput.additionalContext.endsWith("\n[truncated]")).toBe(true)
-    expect(parsed.hookSpecificOutput.additionalContext.length).toBe(9000 + "\n[truncated]".length)
+  test("a short note is the annotation and the model text", () => {
+    const note: DeliveryNote = { text: "[peer maki-aaaaaaaa mk-aaaaaaaa] hello", expires: 0, wake: false, continued: false }
+    const parsed = JSON.parse(hookReply("Stop", [note])) as { systemMessage: string; hookSpecificOutput: { additionalContext: string } }
+    expect(parsed.systemMessage).toBe(note.text)
+    expect(parsed.hookSpecificOutput.additionalContext).toBe(note.text)
+  })
+
+  test("a note longer than one hook is split and the tail is kept", () => {
+    const text = "y".repeat(12_000)
+    const note: DeliveryNote = { text, expires: 99, wake: true, continued: false }
+    const packed = packDelivery([note])
+    expect(packed.included).toHaveLength(1)
+    expect(packed.included[0]?.text.endsWith("\n[continued]")).toBe(true)
+    expect(packed.rest).toEqual([{ text: text.slice(packed.included[0]!.text.length - "\n[continued]".length), expires: 99, wake: true, continued: true }])
+    const head = packed.included[0]!.text.slice(0, -"\n[continued]".length)
+    expect(head + packed.rest[0]!.text).toBe(text)
+    const reply = JSON.parse(hookReply("Stop", packed.included)) as { systemMessage: string }
+    expect([...reply.systemMessage].length).toBeLessThanOrEqual(256)
+  })
+
+  test("a later note waits whole when the first one fills the hook", () => {
+    const first: DeliveryNote = { text: "a".repeat(8000), expires: 1, wake: false, continued: false }
+    const second: DeliveryNote = { text: "b".repeat(2000), expires: 2, wake: false, continued: false }
+    const packed = packDelivery([first, second])
+    expect(packed.included).toEqual([first])
+    expect(packed.rest).toEqual([second])
+  })
+
+  test("a long note arrives whole across the next stop", async () => {
+    const box = layout(tempRoot())
+    const spool = new Spool(box.spoolRoot)
+    await emit(box, { hook_event_name: "SessionStart", sessionId: session, cwd: "/work" })
+    const peer = peerIdOf(session)
+    const body = "z".repeat(12_000)
+    await spool.write(
+      join(spool.inboxPath(peer), "m-long.json"),
+      messageRecord({
+        id: "m-long",
+        from: "mk-aaaaaaaa",
+        fromName: "maki-aaaaaaaa",
+        to: peer,
+        body,
+        kind: "observation",
+        host: "maki",
+      }),
+    )
+    const first = JSON.parse(await emit(box, { hook_event_name: "Stop", sessionId: session, cwd: "/work" })) as {
+      systemMessage: string
+      hookSpecificOutput: { additionalContext: string }
+    }
+    expect(first.hookSpecificOutput.additionalContext.endsWith("\n[continued]")).toBe(true)
+    expect([...first.systemMessage].length).toBeLessThanOrEqual(256)
+    expect(files(spool.inboxPath(peer)).filter((name) => name.endsWith(".json"))).toEqual([])
+    const second = JSON.parse(await emit(box, { hook_event_name: "Stop", sessionId: session, cwd: "/work" })) as {
+      hookSpecificOutput: { additionalContext: string }
+    }
+    const head = first.hookSpecificOutput.additionalContext.slice(0, -"\n[continued]".length)
+    expect(head + second.hookSpecificOutput.additionalContext).toBe(`[peer maki-aaaaaaaa mk-aaaaaaaa] ${body}`)
+    expect(second.hookSpecificOutput.additionalContext.includes("[continued]")).toBe(false)
   })
 
   test("an empty inbox leaves the hook silent", async () => {
@@ -529,7 +583,7 @@ describe("parked mail", () => {
     const runtime = join(tempRoot(), "runtime")
     await appendPending(runtime, session, "still good", Date.now() / 1000 + 60)
     await appendPending(runtime, session, "too old", Date.now() / 1000 - 60)
-    expect(await takePending(runtime, session)).toEqual(["still good"])
+    expect((await takePending(runtime, session)).map((note) => note.text)).toEqual(["still good"])
     expect(await takePending(runtime, session)).toEqual([])
   })
 
@@ -538,6 +592,6 @@ describe("parked mail", () => {
     const path = join(runtime, "pending", `${session}.json`)
     mkdirSync(join(runtime, "pending"), { recursive: true })
     writeFileSync(path, JSON.stringify(["legacy"]))
-    expect(await takePending(runtime, session)).toEqual(["legacy"])
+    expect((await takePending(runtime, session)).map((note) => note.text)).toEqual(["legacy"])
   })
 })

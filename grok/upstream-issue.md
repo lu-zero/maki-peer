@@ -22,5 +22,13 @@ Two primitives would close the gap:
 The injected text is data from another local agent. It must not approve a
 permission, change configuration, or run a slash command.
 
+Checked against grok-build `2bdd1d6a` (`origin/main`). A hook `systemMessage`
+is drawn as a hook annotation and clipped at 256 characters.
+`additionalContext` on Stop continues the turn and is annotated in full.
+`additionalContext` on PostToolUse reaches the model only. `x.ai/interject`
+and `session/prompt` can place text in a session, and only an ACP client can
+call them. A plugin process cannot. MCP server notifications are not
+delivered into the session. The idle-turn gap remains.
+
 Filed upstream as an issue on [xai-org/grok-build](https://github.com/xai-org/grok-build)
 (issue number TBD).

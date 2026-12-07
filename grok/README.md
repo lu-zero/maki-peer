@@ -78,8 +78,17 @@ the turn continues, which is how mail that arrived during the turn reaches
 the model. A prompt submission carries no mail. Mail that arrives while the
 session is idle waits until the next turn.
 
-The hook text is cut at 9,000 characters, under the host cap of 10,000, and a
-cut body ends with `[truncated]`.
+Each hook carries at most 9,000 characters, under the host cap of 10,000.
+A note that does not fit is kept and sent on the next hook, so it arrives
+whole. A note longer than one hook is split. Every piece but the last ends
+with a line `[continued]`, and the next hook carries the rest. The pieces
+together are the original note.
+
+The same hook sets `systemMessage` to a short line of at most 256 characters.
+Grok draws that line as a hook annotation, which is what the user sees. The
+model reads the full text in `additionalContext`. This is the split Maki makes
+between the transcript step and `session.notify`. On Stop, Grok also prints
+the context it hands to the model.
 
 A session id means something only on the host that minted it. A `session`
 field is written only when the receiver is another Grok session, and it is
@@ -96,12 +105,16 @@ runs and omits the `(you)` mark.
 
 An idle session does not start a turn. Grok's plugin surface is hooks plus a
 tools-only MCP server: a hook can attach text to a turn that is already running
-(`PostToolUse`, `Stop`), but nothing a plugin runs can submit a prompt to an
-idle session, and the MCP capability set has no equivalent of Claude Code's
-`claude/channel` notifications. So mail that arrives while the session is idle
-waits for the next turn, wake flag or not; wake-flagged mail is delivered first
-when that turn starts. [upstream-issue.md](upstream-issue.md) is the request to
-expose a turn-start primitive to plugins, to be filed on
+(`PostToolUse`, `Stop`) and can draw a short annotation, but nothing a plugin
+runs can submit a prompt to an idle session. `x.ai/interject` and
+`session/prompt` can place text in a live session, and only an ACP client can
+call them. The MCP capability set has no equivalent of Claude Code's
+`claude/channel` notifications, and server notifications are not delivered
+into the session. So mail that arrives while the session is idle waits for
+the next turn, wake flag or not; wake-flagged mail is delivered first when
+that turn starts, after any split note already in progress.
+[upstream-issue.md](upstream-issue.md) is the request to expose a turn-start
+primitive to plugins, to be filed on
 [xai-org/grok-build](https://github.com/xai-org/grok-build). This package does
 not patch Grok to get there.
 

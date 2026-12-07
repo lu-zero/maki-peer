@@ -144,14 +144,17 @@ function pendingPath(runtime: string, sessionId: string): string {
   return join(runtime, "pending", `${sessionId}.json`)
 }
 
-type PendingMail = string | { text: string; expires: number }
+type PendingMail = string | { text: string; expires: number; wake?: boolean; continued?: boolean }
 
-/** Park a note for another Grok session, keeping its envelope expiry. */
+export type PendingNote = { text: string; expires: number; wake: boolean; continued: boolean }
+
+/** Park a note, keeping its envelope expiry. `continued` is the tail of a note split across hooks. */
 export async function appendPending(
   runtime: string,
   sessionId: string,
   text: string,
   expires: number,
+  flags?: { wake?: boolean; continued?: boolean },
 ): Promise<void> {
   if (!validId(sessionId)) return
   const path = pendingPath(runtime, sessionId)
@@ -159,27 +162,39 @@ export async function appendPending(
   const lines: PendingMail[] = Array.isArray(existing)
     ? existing.filter((item): item is PendingMail => typeof item === "string" || (typeof item === "object" && item !== null && typeof (item as { text?: unknown }).text === "string"))
     : []
-  lines.push({ text, expires })
+  // JSON has no infinity, and a legacy note has none. A finite stand-in keeps
+  // the note past any real expiry check.
+  lines.push({
+    text,
+    expires: Number.isFinite(expires) ? expires : Number.MAX_SAFE_INTEGER,
+    ...(flags?.wake ? { wake: true } : {}),
+    ...(flags?.continued ? { continued: true } : {}),
+  })
   await writeJson(path, lines)
 }
 
 /** Return parked notes that have not expired. A bare string is a legacy note. */
-export async function takePending(runtime: string, sessionId: string, now = Date.now() / 1000): Promise<string[]> {
+export async function takePending(runtime: string, sessionId: string, now = Date.now() / 1000): Promise<PendingNote[]> {
   if (!validId(sessionId)) return []
   const path = pendingPath(runtime, sessionId)
   const existing = await readJson(path)
   await rm(path, { force: true })
   if (!Array.isArray(existing)) return []
-  const lines: string[] = []
+  const lines: PendingNote[] = []
   for (const item of existing) {
     if (typeof item === "string") {
-      lines.push(item)
+      lines.push({ text: item, expires: Number.POSITIVE_INFINITY, wake: false, continued: false })
       continue
     }
     if (typeof item === "object" && item !== null) {
-      const entry = item as { text?: unknown; expires?: unknown }
+      const entry = item as { text?: unknown; expires?: unknown; wake?: unknown; continued?: unknown }
       if (typeof entry.text === "string" && typeof entry.expires === "number" && entry.expires > now) {
-        lines.push(entry.text)
+        lines.push({
+          text: entry.text,
+          expires: entry.expires,
+          wake: entry.wake === true,
+          continued: entry.continued === true,
+        })
       }
     }
   }
