@@ -1,0 +1,128 @@
+# Network peers
+
+Status: design. This page describes how peers on different machines will find
+each other and exchange mail. The local spool protocol does not change.
+
+## Model
+
+The network is a federated mesh. Each user on each machine runs one daemon,
+and every host on that machine shares it along with the spool. A node owns the
+peers that live on it, so a peer inbox exists on exactly one node. Presence is
+replicated, messages are routed, and inbox files are never copied between
+nodes.
+
+## Node identity
+
+`<spool>/node.json` holds a generated node id and an optional display name,
+written once and shared by all five hosts. An SSH target is only an address.
+The bridge handshake exchanges node ids, so reaching one machine by LAN name,
+Tailscale name, or localhost collapses to one node instead of three.
+
+## Transport
+
+SSH socket forwarding. The daemon runs
+
+```
+ssh -N -L <local sock>:<remote daemon sock> <host>
+```
+
+with a shared control master, then connects to the local forwarded socket as
+if the peer were local. No daemon listens on TCP: sshd is the only inbound
+surface, and SSH supplies authentication and encryption. This follows the
+remote setup in jcode (`docs/SERVER_ARCHITECTURE.md`, "Local client, remote
+server"), which forwards a Unix socket the same way.
+
+## Discovery
+
+Discovery only supplies addresses:
+
+- seeds from the config file, always available
+- opt-in `Host` aliases from `~/.ssh/config`
+- mDNS on the LAN, advertising the node id and SSH port
+- Tailscale peers when `tailscale status --json` is available, which also
+  handles NAT and subnet crossing
+
+## Trust
+
+Trust is delegated to SSH. The daemon runs with `BatchMode=yes` and never
+bypasses host key verification. First contact uses
+`StrictHostKeyChecking=accept-new` to pin the key, and a later mismatch fails
+and is surfaced as a notice. `strict = true` in the config requires the key in
+`known_hosts` before any connection. If SSH succeeds, the connection is
+trusted; anything the remote user can do over SSH is already in scope.
+
+## Presence
+
+Each daemon pushes its local owner records to connected peers. The receiver
+writes them into its own `owners/` directory with `last_seen` stamped from its
+own clock, refreshing about every five seconds inside the fifteen second stale
+window, and adds `origin.node`. On a lost connection it stops refreshing, so
+remote peers age out through the existing rule. Clock skew does not affect
+liveness. A local record always wins over a remote record with the same peer
+id.
+
+## Messages
+
+The daemon watches `inboxes/<peer>/`. For a peer whose presence names another
+node it forwards the record with `remaining_ms = expires - now`, never the
+absolute expiry. The receiver lands it as `expires = now + remaining_ms`, so
+clock skew cancels out. The message id is the file name, which makes a retry
+idempotent. An acknowledgement deletes the sender copy. A message for a peer
+that is unreachable waits until the peer returns or the message expires.
+Messages for local peers are never forwarded.
+
+## Delivery guarantees
+
+At least once, the same contract the spool already has. A short seen ledger
+bounds duplicates, and a daemon restart after a lost acknowledgement can
+redeliver one message.
+
+## Daemon lifecycle
+
+Borrowed from jcode (`crates/jcode-app-core/src/server/socket.rs`):
+
+- a socket-scoped `flock` lock, so there is one daemon per socket
+- a detached child via `setsid`
+- a readiness pipe, so the spawner waits for a real ready byte instead of
+  polling
+- a ping probe as a fallback, and stale socket reaping
+
+The socket and lock live under `$XDG_RUNTIME_DIR/maki-peer/`. Each long-lived
+plugin context calls `maki-peer-daemon ensure` once. The command starts the
+daemon if needed and exits when the socket answers. Hooks never spawn it.
+
+## Config
+
+`$XDG_CONFIG_HOME/maki-peer/config.toml`:
+
+```toml
+[transport]
+ssh = "ssh"
+seeds = ["me@box2", "me@box3"]
+discover = ["ssh-config", "mdns", "tailscale"]
+
+[trust]
+strict = false
+
+[node]
+name = "desk"
+```
+
+## Limits
+
+- Same user only. The spool is per user, and a peer connection runs as that
+  user.
+- A peer id claimed by two nodes, for example a session resumed elsewhere,
+  is ambiguous. The local record wins and the collision is logged.
+- `same_dir_only` compares path strings, so the plugin copies should also
+  compare `origin.node` once the field exists.
+- A full mesh of SSH tunnels is meant for a handful of machines. Larger sets
+  would need a gossip or hub layer.
+- Message expiry is carried as a remaining duration, so clocks only need to
+  be sane within one node.
+
+## What does not change
+
+The five hosts keep writing to and reading from the local spool with the same
+records, claims, and delivery rules. The daemon is transport, not a second
+source of truth.
