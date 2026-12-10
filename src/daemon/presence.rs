@@ -96,6 +96,41 @@ pub fn accept(
     Ok(landed)
 }
 
+/// This node's live owner records, keyed by peer id.
+pub fn local_snapshot(spool: &Spool, node: &Node, now: f64) -> io::Result<BTreeMap<String, Value>> {
+    let mut snapshot = BTreeMap::new();
+    for record in live_owners(spool, node, now)?.local {
+        if let Some(id) = record.get("id").and_then(Value::as_str) {
+            snapshot.insert(id.to_owned(), record);
+        }
+    }
+    Ok(snapshot)
+}
+
+/// Drop records a peer says it no longer has. A local record is never touched.
+pub fn forget(spool: &Spool, node: &Node, source: &str, ids: &[String]) -> io::Result<usize> {
+    if source == node.id {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for id in ids {
+        if !valid_peer_id(id) {
+            continue;
+        }
+        let path = spool.owner_path(id);
+        match spool.read_record(&path) {
+            Ok(record) if origin_node(&record) == Some(source) => {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(removed)
+}
+
 fn origin_node(record: &Value) -> Option<&str> {
     record
         .get("origin")?

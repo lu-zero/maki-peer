@@ -2,6 +2,7 @@ use std::{env, os::fd::RawFd};
 
 use anyhow::{Context, Result, bail};
 use maki_peer::daemon::{
+    config::Config,
     node,
     singleton::{self, Layout},
     spool::Spool,
@@ -20,14 +21,16 @@ async fn main() -> Result<()> {
             let ready = ready_fd(&mut args)?;
             let spool = Spool::resolve()?;
             let node = node::load_or_create(spool.root())?;
-            singleton::run(&Layout::resolve(), ready, spool, node).await
+            let config = Config::load()?;
+            singleton::run(&Layout::resolve(), ready, spool, node, config).await
         }
+        Some("bridge") => singleton::bridge(&Layout::resolve()).await,
         Some("status") => {
             println!("{}", singleton::status(&Layout::resolve()).await?);
             Ok(())
         }
         Some(other) => bail!("unknown subcommand {other:?}"),
-        None => bail!("usage: maki-peer-daemon ensure | run [--ready-fd FD] | status"),
+        None => bail!("usage: maki-peer-daemon ensure | run [--ready-fd FD] | bridge | status"),
     }
 }
 
