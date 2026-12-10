@@ -18,8 +18,9 @@ async fn main() -> Result<()> {
         }
         Some("run") => {
             let ready = ready_fd(&mut args)?;
-            let node = node::load_or_create(Spool::resolve()?.root())?;
-            singleton::run(&Layout::resolve(), ready, node).await
+            let spool = Spool::resolve()?;
+            let node = node::load_or_create(spool.root())?;
+            singleton::run(&Layout::resolve(), ready, spool, node).await
         }
         Some("status") => {
             println!("{}", singleton::status(&Layout::resolve()).await?);

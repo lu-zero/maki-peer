@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde_json::Value;
+
 pub const OWNERS_DIR: &str = "owners";
 pub const INBOXES_DIR: &str = "inboxes";
 pub const NODE_FILE: &str = "node.json";
@@ -76,6 +78,51 @@ impl Spool {
     pub fn prepare(&self) -> io::Result<()> {
         std::fs::create_dir_all(self.owners_dir())?;
         std::fs::create_dir_all(self.inboxes_dir())
+    }
+
+    pub fn owner_path(&self, id: &str) -> PathBuf {
+        self.owners_dir().join(format!("{id}.json"))
+    }
+
+    /// Every owner record on disk, claims and temporaries excluded.
+    pub fn owner_files(&self) -> io::Result<Vec<PathBuf>> {
+        let entries = match std::fs::read_dir(self.owners_dir()) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    pub fn read_record(&self, path: &Path) -> io::Result<Value> {
+        let bytes = std::fs::read(path)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    /// Write a record atomically, the way the hosts do.
+    pub fn write_record(&self, path: &Path, value: &Value) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let temp = path.with_extension(format!("{}.{nanos}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec(value)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        std::fs::write(&temp, bytes)?;
+        std::fs::rename(&temp, path)
     }
 }
 

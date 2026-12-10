@@ -19,7 +19,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
-use super::node::Node;
+use super::{node::Node, presence, spool::Spool};
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 pub const LOCK_NAME: &str = "daemon.lock";
@@ -128,13 +128,13 @@ pub async fn ensure_running(layout: &Layout) -> Result<Ensure> {
 
 /// Serve the shared socket until the process ends. Returns at once when
 /// another daemon already holds the lock.
-pub async fn run(layout: &Layout, ready: Option<RawFd>, node: Node) -> Result<()> {
+pub async fn run(layout: &Layout, ready: Option<RawFd>, spool: Spool, node: Node) -> Result<()> {
     layout.prepare().context("prepare the runtime directory")?;
     let Some(_lock) = DaemonLock::try_acquire(&layout.lock).context("take the daemon lock")? else {
         return Ok(());
     };
     let listener = bind(layout).context("bind the daemon socket")?;
-    serve(listener, ready, node)
+    serve(listener, ready, spool, node)
         .await
         .context("serve the daemon socket")
 }
@@ -177,7 +177,12 @@ fn bind(layout: &Layout) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-async fn serve(listener: UnixListener, ready: Option<RawFd>, node: Node) -> io::Result<()> {
+async fn serve(
+    listener: UnixListener,
+    ready: Option<RawFd>,
+    spool: Spool,
+    node: Node,
+) -> io::Result<()> {
     if let Some(fd) = ready {
         let byte = [1u8];
         unsafe {
@@ -187,6 +192,7 @@ async fn serve(listener: UnixListener, ready: Option<RawFd>, node: Node) -> io::
     }
     loop {
         let (mut stream, _) = listener.accept().await?;
+        let spool = spool.clone();
         let node = node.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 64];
@@ -196,10 +202,25 @@ async fn serve(listener: UnixListener, ready: Option<RawFd>, node: Node) -> io::
             let reply = if buf[..n].starts_with(b"ping") {
                 "pong\n".to_owned()
             } else if buf[..n].starts_with(b"status") {
-                match &node.name {
-                    Some(name) => format!("node={} name={}\n", node.id, name),
-                    None => format!("node={}\n", node.id),
+                let now = presence::now_secs();
+                let counts = {
+                    let spool = spool.clone();
+                    let node = node.clone();
+                    tokio::task::spawn_blocking(move || {
+                        presence::live_owners(&spool, &node, now)
+                            .map(|peers| (peers.local.len(), peers.remote.len()))
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or((0, 0))
+                };
+                let mut line = format!("node={}", node.id);
+                if let Some(name) = &node.name {
+                    line.push_str(&format!(" name={name}"));
                 }
+                line.push_str(&format!(" local={} remote={}\n", counts.0, counts.1));
+                line
             } else {
                 return;
             };
@@ -314,8 +335,16 @@ mod tests {
             id: "node-a".to_owned(),
             name: Some("desk".to_owned()),
         };
-        let serving = tokio::spawn(serve(listener, None, node));
-        assert_eq!(status(&layout).await.unwrap(), "node=node-a name=desk");
+        let serving = tokio::spawn(serve(
+            listener,
+            None,
+            Spool::new(dir.path().join("spool")),
+            node,
+        ));
+        assert_eq!(
+            status(&layout).await.unwrap(),
+            "node=node-a name=desk local=0 remote=0"
+        );
         serving.abort();
     }
 
