@@ -1,7 +1,11 @@
 use std::{env, os::fd::RawFd};
 
 use anyhow::{Context, Result, bail};
-use maki_peer::daemon::singleton::{self, Layout};
+use maki_peer::daemon::{
+    node,
+    singleton::{self, Layout},
+    spool::Spool,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -14,10 +18,15 @@ async fn main() -> Result<()> {
         }
         Some("run") => {
             let ready = ready_fd(&mut args)?;
-            singleton::run(&Layout::resolve(), ready).await
+            let node = node::load_or_create(Spool::resolve()?.root())?;
+            singleton::run(&Layout::resolve(), ready, node).await
+        }
+        Some("status") => {
+            println!("{}", singleton::status(&Layout::resolve()).await?);
+            Ok(())
         }
         Some(other) => bail!("unknown subcommand {other:?}"),
-        None => bail!("usage: maki-peer-daemon ensure | run [--ready-fd FD]"),
+        None => bail!("usage: maki-peer-daemon ensure | run [--ready-fd FD] | status"),
     }
 }
 

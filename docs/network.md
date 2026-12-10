@@ -14,7 +14,13 @@ nodes.
 ## Node identity
 
 `<spool>/node.json` holds a generated node id and an optional display name,
-written once and shared by all five hosts. An SSH target is only an address.
+written once by the daemon and shared by all five hosts:
+
+```json
+{ "id": "9f2c...", "name": "desk" }
+```
+
+An SSH target is only an address.
 The bridge handshake exchanges node ids, so reaching one machine by LAN name,
 Tailscale name, or localhost collapses to one node instead of three.
 

@@ -19,6 +19,8 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
+use super::node::Node;
+
 pub const SOCKET_NAME: &str = "daemon.sock";
 pub const LOCK_NAME: &str = "daemon.lock";
 
@@ -126,15 +128,26 @@ pub async fn ensure_running(layout: &Layout) -> Result<Ensure> {
 
 /// Serve the shared socket until the process ends. Returns at once when
 /// another daemon already holds the lock.
-pub async fn run(layout: &Layout, ready: Option<RawFd>) -> Result<()> {
+pub async fn run(layout: &Layout, ready: Option<RawFd>, node: Node) -> Result<()> {
     layout.prepare().context("prepare the runtime directory")?;
     let Some(_lock) = DaemonLock::try_acquire(&layout.lock).context("take the daemon lock")? else {
         return Ok(());
     };
     let listener = bind(layout).context("bind the daemon socket")?;
-    serve(listener, ready)
+    serve(listener, ready, node)
         .await
         .context("serve the daemon socket")
+}
+
+/// The identity the daemon reports, for checking a machine's node.
+pub async fn status(layout: &Layout) -> Result<String> {
+    let mut stream = UnixStream::connect(&layout.socket)
+        .await
+        .with_context(|| format!("the daemon is not running on {}", layout.socket.display()))?;
+    stream.write_all(b"status\n").await?;
+    let mut reply = [0u8; 256];
+    let n = stream.read(&mut reply).await?;
+    Ok(String::from_utf8_lossy(&reply[..n]).trim_end().to_owned())
 }
 
 /// Ask the daemon on `socket` whether it is alive.
@@ -164,7 +177,7 @@ fn bind(layout: &Layout) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-async fn serve(listener: UnixListener, ready: Option<RawFd>) -> io::Result<()> {
+async fn serve(listener: UnixListener, ready: Option<RawFd>, node: Node) -> io::Result<()> {
     if let Some(fd) = ready {
         let byte = [1u8];
         unsafe {
@@ -174,14 +187,23 @@ async fn serve(listener: UnixListener, ready: Option<RawFd>) -> io::Result<()> {
     }
     loop {
         let (mut stream, _) = listener.accept().await?;
+        let node = node.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 64];
             let Ok(n) = stream.read(&mut buf).await else {
                 return;
             };
-            if buf[..n].starts_with(b"ping") {
-                let _ = stream.write_all(b"pong\n").await;
-            }
+            let reply = if buf[..n].starts_with(b"ping") {
+                "pong\n".to_owned()
+            } else if buf[..n].starts_with(b"status") {
+                match &node.name {
+                    Some(name) => format!("node={} name={}\n", node.id, name),
+                    None => format!("node={}\n", node.id),
+                }
+            } else {
+                return;
+            };
+            let _ = stream.write_all(reply.as_bytes()).await;
         });
     }
 }
@@ -280,6 +302,21 @@ mod tests {
         });
         assert!(probe(&layout.socket).await);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_node_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::with_runtime_dir(dir.path());
+        layout.prepare().unwrap();
+        let listener = bind(&layout).unwrap();
+        let node = Node {
+            id: "node-a".to_owned(),
+            name: Some("desk".to_owned()),
+        };
+        let serving = tokio::spawn(serve(listener, None, node));
+        assert_eq!(status(&layout).await.unwrap(), "node=node-a name=desk");
+        serving.abort();
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use std::{
 
 pub const OWNERS_DIR: &str = "owners";
 pub const INBOXES_DIR: &str = "inboxes";
+pub const NODE_FILE: &str = "node.json";
 
 /// Resolve the spool root the way every host does.
 ///

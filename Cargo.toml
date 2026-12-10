@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 libc = "0.2"
+serde_json = "1"
 tokio = { version = "1", features = [
   "fs",
   "io-util",
@@ -23,7 +24,6 @@ tokio = { version = "1", features = [
 maki-agent = { git = "https://github.com/lu-zero/maki", rev = "229386fb" }
 maki-lua = { git = "https://github.com/lu-zero/maki", rev = "229386fb" }
 maki-storage = { git = "https://github.com/lu-zero/maki", rev = "229386fb" }
-serde_json = "1"
 smol = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["sync"] }
