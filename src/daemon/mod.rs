@@ -1,4 +1,5 @@
 pub mod config;
+pub mod delivery;
 pub mod mesh;
 pub mod node;
 pub mod presence;

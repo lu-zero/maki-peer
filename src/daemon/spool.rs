@@ -33,6 +33,15 @@ pub fn resolve_spool(
     }
 }
 
+/// Peer and message ids: ASCII letters, digits, underscore and hyphen.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spool {
     root: PathBuf,
@@ -78,6 +87,24 @@ impl Spool {
     pub fn prepare(&self) -> io::Result<()> {
         std::fs::create_dir_all(self.owners_dir())?;
         std::fs::create_dir_all(self.inboxes_dir())
+    }
+
+    pub fn inbox_files(&self, peer: &str) -> io::Result<Vec<PathBuf>> {
+        let entries = match std::fs::read_dir(self.inbox_dir(peer)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        Ok(paths)
     }
 
     pub fn owner_path(&self, id: &str) -> PathBuf {

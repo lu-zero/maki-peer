@@ -9,11 +9,12 @@ use std::{collections::BTreeMap, io, path::Path};
 
 use serde_json::Value;
 
-use super::{node::Node, spool::Spool};
+use super::{
+    node::Node,
+    spool::{self, Spool},
+};
 
 pub const OWNER_STALE_SECS: f64 = 15.0;
-
-const MAX_ID_CHARS: usize = 128;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Peers {
@@ -76,7 +77,7 @@ pub fn accept(
         let Some(id) = record.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if !valid_peer_id(id) {
+        if !spool::valid_id(id) {
             continue;
         }
         if let Some(claimed) = origin_node(record)
@@ -114,7 +115,7 @@ pub fn forget(spool: &Spool, node: &Node, source: &str, ids: &[String]) -> io::R
     }
     let mut removed = 0;
     for id in ids {
-        if !valid_peer_id(id) {
+        if !spool::valid_id(id) {
             continue;
         }
         let path = spool.owner_path(id);
@@ -131,6 +132,29 @@ pub fn forget(spool: &Spool, node: &Node, source: &str, ids: &[String]) -> io::R
     Ok(removed)
 }
 
+/// The live peer ids a node owns, by reading its replicated presence.
+pub fn owned_by(spool: &Spool, source: &str, now: f64) -> io::Result<BTreeMap<String, Value>> {
+    let mut owned = BTreeMap::new();
+    for path in spool.owner_files()? {
+        let Ok(record) = spool.read_record(&path) else {
+            continue;
+        };
+        let Some(id) = record.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(last_seen) = record.get("last_seen").and_then(Value::as_f64) else {
+            continue;
+        };
+        if now - last_seen > OWNER_STALE_SECS {
+            continue;
+        }
+        if origin_node(&record) == Some(source) {
+            owned.insert(id.to_owned(), record);
+        }
+    }
+    Ok(owned)
+}
+
 fn origin_node(record: &Value) -> Option<&str> {
     record
         .get("origin")?
@@ -145,14 +169,6 @@ fn local_owner(spool: &Spool, path: &Path, node: &Node) -> io::Result<bool> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
     }
-}
-
-fn valid_peer_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.chars().count() <= MAX_ID_CHARS
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn stamp(record: &mut Value, source: &str, now: f64) {
