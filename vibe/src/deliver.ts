@@ -34,6 +34,14 @@ export async function takeMail(spool: Spool, sessionId: string): Promise<string>
   // the oldest-first order.
   lines.sort((a, b) => Number(b.wake) - Number(a.wake))
   let text = lines.map((line) => line.text).join("\n")
-  if (text.length > MAX_DELIVERY_CHARS) text = `${text.slice(0, MAX_DELIVERY_CHARS)}\n[truncated]`
+  if (text.length > MAX_DELIVERY_CHARS) {
+    // The cap counts UTF-16 units, so a cut can land inside a surrogate pair.
+    // Keep the whole code point: half of one is not text a model can read.
+    let cut = MAX_DELIVERY_CHARS
+    const last = text.charCodeAt(cut - 1)
+    const next = text.charCodeAt(cut)
+    if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) cut += 1
+    text = `${text.slice(0, cut)}\n[truncated]`
+  }
   return JSON.stringify({ hook_specific_output: { additional_context: text } })
 }

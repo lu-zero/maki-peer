@@ -37,7 +37,7 @@ const TOOLS = [
   },
   {
     name: "peer_broadcast",
-    description: "Send an observation to EVERY peer on this machine, Maki and OpenCode alike, including sessions belonging to other work and to other people. Each recipient gets it as a message in their own session, so it lands in context you do not control. Broadcast when the whole machine should know, such as a system wide action or a change other people depend on, and use same_dir_only to reach the team working in one directory. Two agents working closely together should use peer_send.",
+    description: "Send an observation to EVERY peer on this machine, whatever its host, including sessions belonging to other work and to other people. Each recipient gets it as a message in their own session, so it lands in context you do not control. Broadcast when the whole machine should know, such as a system wide action or a change other people depend on, and use same_dir_only to reach the team working in one directory. Two agents working closely together should use peer_send.",
     inputSchema: {
       type: "object",
       properties: {
@@ -95,11 +95,20 @@ async function onMessage(message: unknown, host: McpHost): Promise<unknown | und
       typeof params.arguments === "object" && params.arguments !== null
         ? (params.arguments as Record<string, unknown>)
         : {}
-    const result = await callTool(new Spool(host.spoolRoot), host.pluginData, name, args)
-    return reply(request.id, {
-      content: [{ type: "text", text: result.text }],
-      ...(result.error ? { isError: true } : {}),
-    })
+    try {
+      const result = await callTool(new Spool(host.spoolRoot), host.pluginData, name, args)
+      return reply(request.id, {
+        content: [{ type: "text", text: result.text }],
+        ...(result.error ? { isError: true } : {}),
+      })
+    } catch (error) {
+      // A tool that throws must not take the server down with it: the session
+      // keeps the connection for its next call.
+      return reply(request.id, {
+        content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+        isError: true,
+      })
+    }
   }
   return failure(request.id, -32601, `method not found: ${request.method ?? ""}`)
 }

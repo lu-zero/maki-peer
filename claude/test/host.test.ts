@@ -11,7 +11,7 @@ import { refreshAll } from "../src/daemon.ts"
 import { messageRecord } from "../src/shared/peer.ts"
 import { parseOwner } from "../src/shared/protocol.ts"
 import { Spool } from "../src/shared/spool.ts"
-import { handleEvent } from "../src/handle.ts"
+import { handleEvent, hookReply, MAX_HOOK_CHARS } from "../src/handle.ts"
 import { peerIdOf, saveState, type SessionState } from "../src/state.ts"
 import { callTool } from "../src/tools.ts"
 
@@ -231,6 +231,25 @@ describe("mcp server", () => {
     expect(((replies[1]?.result as { tools: unknown[] }).tools).length).toBe(4)
     expect(((replies[2]?.result as { content: { text: string }[] }).content[0]?.text)).toContain(peerIdOf(session))
     delete process.env.MAKI_PEER_SPOOL
+  })
+})
+
+describe("hook reply", () => {
+  test("a cut never splits a surrogate pair", () => {
+    // The emoji's two code units straddle the cap.
+    const line = `${"x".repeat(MAX_HOOK_CHARS - 1)}😀tail`
+    const reply = JSON.parse(hookReply("PostToolUse", [line])) as {
+      hookSpecificOutput: { additionalContext: string }
+    }
+    expect(reply.hookSpecificOutput.additionalContext).toContain("😀")
+    expect(reply.hookSpecificOutput.additionalContext.endsWith("\n[truncated]")).toBe(true)
+  })
+
+  test("a short reply is passed through whole", () => {
+    const reply = JSON.parse(hookReply("Stop", ["one", "two"])) as {
+      hookSpecificOutput: { additionalContext: string }
+    }
+    expect(reply.hookSpecificOutput.additionalContext).toBe("one\ntwo")
   })
 })
 

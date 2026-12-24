@@ -101,7 +101,8 @@ turn's `pre_agent` claim, and it expires an hour later if no turn comes.
 `pre_agent` and `pre_tool` mark the session working and record the project
 directory from the hook payload. Until that payload has been seen, the
 presence record has no directory, and `same_dir_only` refuses to select
-peers. The host does not report a model, a title, or a permission prompt, so
+peers. The MCP server cannot fill it in: `mcp.json` starts it in the plugin
+directory, so only a hook payload carries the session's directory. The host does not report a model, a title, or a permission prompt, so
 the status is `working` or `idle`.
 
 A session id means something only on the host that minted it. A `session`

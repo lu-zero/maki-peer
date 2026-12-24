@@ -200,6 +200,7 @@ local MAX_FLOAT_TITLE_RUNES = 48
 local MAX_TOPIC_RUNES = 48
 local MAX_MODEL_RUNES = 64
 local MAX_NAME_RUNES = 32
+local MAX_PATH_RUNES = 256
 local MIN_ABBREV_CHARS = 4
 
 -- The three statuses the protocol knows. A record that says anything else is
@@ -494,6 +495,13 @@ local function scan_owners()
         -- record, and the two halves have to read the same.
         record.title = sanitize_title(record.title)
         record.model = sanitize_text(record.model, MAX_MODEL_RUNES)
+        -- The name, the directory and the host label are printed too, so they
+        -- are read with the same rule as a title.
+        record.name = sanitize_text(record.name, MAX_NAME_RUNES) or record.id
+        record.cwd = sanitize_text(record.cwd, MAX_PATH_RUNES)
+        if type(record.origin) == "table" then
+          record.origin.host = sanitize_text(record.origin.host, MAX_NAME_RUNES)
+        end
         if not KNOWN_STATUSES[record.status] then
           record.status = "idle"
         end
@@ -814,7 +822,11 @@ end
 -- One string, mirrored byte for byte by the opencode half, so a reader can map
 -- the prefix back to a name without consulting peer_list.
 local function delivery_text(message)
-  return string.format("[peer %s %s] %s", message.from_name, message.from, message_body(message))
+  -- The sender name is free text from another host, printed on one line with
+  -- the id: sanitised like a title, and the id stands in when nothing
+  -- printable is left.
+  local name = sanitize_text(message.from_name, MAX_NAME_RUNES) or message.from
+  return string.format("[peer %s %s] %s", name, message.from, message_body(message))
 end
 
 -- A step is one line, so the body is flattened to one line and cut. The whole
@@ -1716,7 +1728,7 @@ maki.api.register_tool({
 maki.api.register_tool({
   name = "peer_broadcast",
   kind = "other",
-  description = "Send an observation to EVERY peer on this machine, Maki and OpenCode alike, including sessions belonging to other work and to other people. Each recipient gets it as a message in their own session, so it lands in context you do not control. Broadcast when the whole machine should know, such as a system wide action or a change other people depend on, and use same_dir_only to reach the team working in one directory. Two agents working closely together should use peer_send.",
+  description = "Send an observation to EVERY peer on this machine, whatever its host, including sessions belonging to other work and to other people. Each recipient gets it as a message in their own session, so it lands in context you do not control. Broadcast when the whole machine should know, such as a system wide action or a change other people depend on, and use same_dir_only to reach the team working in one directory. Two agents working closely together should use peer_send.",
   schema = {
     type = "object",
     properties = {

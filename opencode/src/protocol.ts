@@ -49,6 +49,10 @@ export const NAME_HEX_WIDTH = 8
 export const MAX_TITLE_RUNES = 64
 export const MAX_TOPIC_RUNES = 48
 export const MAX_MODEL_RUNES = 64
+/** A peer name is `label-hex`, but a record's is free text until it is read. */
+export const MAX_NAME_RUNES = 32
+/** A working directory is shown in full, so it only needs a sane bound. */
+export const MAX_PATH_RUNES = 256
 
 const ID_PATTERN = /^[\w-]+$/
 const MAX_ID_LENGTH = 128
@@ -129,16 +133,18 @@ export function parseOwner(value: unknown): Owner | undefined {
   return {
     protocol: value.protocol,
     id: value.id,
-    name: value.name,
+    // Free text written by another session, printed in the list and in
+    // resolution errors: sanitised on the way in, like a title.
+    name: titleOf(value.name, MAX_NAME_RUNES) ?? value.id,
     started,
     last_seen: lastSeen,
     status: typeof value.status === "string" && KNOWN_STATUSES.has(value.status) ? value.status : "idle",
     ...(titleOf(value.model, MAX_MODEL_RUNES) ? { model: titleOf(value.model, MAX_MODEL_RUNES) } : {}),
-    ...(typeof value.cwd === "string" && value.cwd !== "" ? { cwd: value.cwd } : {}),
+    ...(titleOf(value.cwd, MAX_PATH_RUNES) ? { cwd: titleOf(value.cwd, MAX_PATH_RUNES) } : {}),
     ...(titleOf(value.title) ? { title: titleOf(value.title) } : {}),
     ...(typeof value.instance === "string" && value.instance !== "" ? { instance: value.instance } : {}),
     ...(typeof value.session_id === "string" && value.session_id !== "" ? { session_id: value.session_id } : {}),
-    ...(isRecord(value.origin) ? { origin: { host: value.origin.host } } : {}),
+    ...(isRecord(value.origin) ? { origin: { host: titleOf(value.origin.host, MAX_NAME_RUNES) } } : {}),
   }
 }
 

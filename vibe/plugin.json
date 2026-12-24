@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "maki-peer",
   "version": "0.1.0",
-  "description": "Local peer discovery and observation messaging with Maki, OpenCode, and Grok.",
+  "description": "Local peer discovery and observation messaging across coding agents",
   "author": {
     "name": "Luca Barbato"
   },

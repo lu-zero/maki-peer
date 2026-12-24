@@ -3,7 +3,7 @@ import { receiveOnce } from "./shared/receive.ts"
 import { Spool } from "./shared/spool.ts"
 import { listStates, loadState, peerIdOf, publish, removeState, saveState, unpublish, type SessionState } from "./state.ts"
 
-const MAX_HOOK_CHARS = 9000
+export const MAX_HOOK_CHARS = 9000
 
 const EVENT_NAMES: Record<string, string> = {
   session_start: "SessionStart",
@@ -51,7 +51,15 @@ function noteOf(event: unknown): string {
 export function hookReply(event: "PostToolUse" | "Stop", lines: string[]): string {
   if (lines.length === 0) return ""
   let body = lines.join("\n")
-  if (body.length > MAX_HOOK_CHARS) body = `${body.slice(0, MAX_HOOK_CHARS)}\n[truncated]`
+  if (body.length > MAX_HOOK_CHARS) {
+    // The cap counts UTF-16 units, so the cut can land inside a surrogate
+    // pair. Keep the whole code point: half of one is not text a model can read.
+    let cut = MAX_HOOK_CHARS
+    const last = body.charCodeAt(cut - 1)
+    const next = body.charCodeAt(cut)
+    if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) cut += 1
+    body = `${body.slice(0, cut)}\n[truncated]`
+  }
   return JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: body } })
 }
 

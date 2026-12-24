@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 
 import { takeMail } from "../src/deliver.ts"
 import { encodeMessage, LineReader } from "../src/frame.ts"
-import { sessionIdFromPluginData } from "../src/identity.ts"
+import { MAX_DELIVERY_CHARS, sessionIdFromPluginData } from "../src/identity.ts"
 import { handleHook } from "../src/hook.ts"
 import { serve } from "../src/mcp.ts"
 import { peerIdOf } from "../src/presence.ts"
@@ -124,6 +124,51 @@ describe("presence", () => {
   })
 })
 
+describe("mcp server", () => {
+  test("the server keeps serving when a tool throws", async () => {
+    const box = layout()
+    const now = Math.floor(Date.now() / 1000)
+    await box.spool.prepare()
+    await box.spool.write(box.spool.ownerPath("maki-target"), {
+      protocol: 1,
+      id: "maki-target",
+      name: "maki-target",
+      started: now,
+      last_seen: now,
+      status: "idle",
+    })
+    // A file where the inbox directory belongs: queueing for it fails.
+    await box.spool.write(join(box.spoolRoot, "inboxes", "maki-target"), {})
+
+    const input = (async function* () {
+      yield encodeMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "peer_send", arguments: { peer_id: "maki-target", message: "hi" } },
+      })
+      yield encodeMessage({ jsonrpc: "2.0", id: 2, method: "ping" })
+    })()
+    const chunks: string[] = []
+    const output = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(Buffer.from(chunk).toString("utf8"))
+        callback()
+      },
+    })
+    await serve(input, output, { spoolRoot: box.spoolRoot, pluginData: box.pluginData })
+
+    const replies = chunks
+      .join("")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { jsonrpc: string; id: number; result: { isError?: boolean } })
+    expect(replies[0]?.id).toBe(1)
+    expect(replies[0]?.result.isError).toBe(true)
+    expect(replies[1]).toEqual({ jsonrpc: "2.0", id: 2, result: {} })
+  })
+})
+
 describe("delivery", () => {
   test("post_tool appends mail and post_agent leaves it queued", async () => {
     const box = layout()
@@ -225,6 +270,26 @@ describe("delivery", () => {
     )
     expect(await takeMail(box.spool, box.sessionId)).toBe("")
     expect(await box.spool.read(join(box.spool.inboxPath(peerId), `${id}.json`))).toBeUndefined()
+  })
+
+  test("a cut never splits a surrogate pair", async () => {
+    const box = layout()
+    const peerId = peerIdOf(box.sessionId)
+    const id = `${peerId}-split`
+    await box.spool.prepare()
+    await box.spool.ensureInbox(peerId)
+    const prefix = "[peer maki-aaaaaaaa maki-aaaaaaaa] "
+    // The emoji's two code units straddle the cap.
+    const body = `${"x".repeat(MAX_DELIVERY_CHARS - prefix.length - 1)}😀tail`
+    await box.spool.write(
+      join(box.spool.inboxPath(peerId), `${id}.json`),
+      messageRecord({ id, from: "maki-aaaaaaaa", fromName: "maki-aaaaaaaa", to: peerId, body, kind: "observation", host: "maki" }),
+    )
+    const reply = await takeMail(box.spool, box.sessionId)
+    const text = (JSON.parse(reply) as { hook_specific_output: { additional_context: string } }).hook_specific_output
+      .additional_context
+    expect(text).toContain("😀")
+    expect(text.endsWith("\n[truncated]")).toBe(true)
   })
 
   test("a long delivery is cut", async () => {

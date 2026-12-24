@@ -6,6 +6,7 @@ import {
   MAX_TOPIC_RUNES,
   MESSAGE_TTL_SECONDS,
   MAX_LIST_TITLE_RUNES,
+  MAX_NAME_RUNES,
   MIN_ABBREV_CHARS,
   NAME_HEX_WIDTH,
   ORIGIN_HOST,
@@ -340,7 +341,10 @@ export function topicOf(value: unknown): string | undefined {
 
 export function deliveryText(message: { from_name: string; from: string; body: string; topic?: string }): string {
   const topic = topicOf(message.topic)
-  return `[peer ${message.from_name} ${message.from}] ${topic ? `${topic}: ` : ""}${message.body}`
+  // The name is free text from another host, printed on one line with the id:
+  // sanitised like a title, and the id stands in when nothing printable is left.
+  const name = titleOf(message.from_name, MAX_NAME_RUNES) ?? message.from
+  return `[peer ${name} ${message.from}] ${topic ? `${topic}: ` : ""}${message.body}`
 }
 
 export type MarkEntry = { id: string; last_seen: number }
@@ -582,7 +586,10 @@ export function formatPeerLines(
   }
   if (peers.length <= 4) {
     const lines = peers.map((peer) => render(peer))
-    if (peers.length <= 1) lines.push("No other local peers are registered.")
+    // The line says "other", so it only belongs when the one peer is this host.
+    if (peers.length === 0 || (peers.length === 1 && self.ids.has(peers[0]?.id ?? ""))) {
+      lines.push("No other local peers are registered.")
+    }
     return lines
   }
   // A shared service can publish dozens of sessions. Put the ones that need

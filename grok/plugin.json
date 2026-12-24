@@ -1,5 +1,5 @@
 {
   "name": "maki-peer",
-  "description": "Local peer discovery and observation messaging with Maki, OpenCode, and Grok",
+  "description": "Local peer discovery and observation messaging across coding agents",
   "version": "0.1.0"
 }

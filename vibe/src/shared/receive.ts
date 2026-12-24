@@ -92,8 +92,11 @@ async function claim(spool: Spool, path: string, instance: string): Promise<stri
  * may take it, which is how at-least-once survives both a crash and a slow
  * delivery.
  */
-async function unclaim(spool: Spool, claimPath: string): Promise<void> {
-  await spool.rename(claimPath, originalPath(claimPath)).catch(() => {})
+async function unclaim(spool: Spool, claimPath: string): Promise<boolean> {
+  return spool.rename(claimPath, originalPath(claimPath)).then(
+    () => true,
+    () => false,
+  )
 }
 
 /**
@@ -112,8 +115,7 @@ async function recoverAbandoned(input: {
     if (!path.endsWith(CLAIM_SUFFIX)) continue
     const info = await input.spool.stat(path)
     if (info && input.nowMs - info.mtimeMs < CLAIM_TIMEOUT_SECONDS * 1000) continue
-    await unclaim(input.spool, path)
-    recovered++
+    if (await unclaim(input.spool, path)) recovered++
   }
   return recovered
 }
@@ -186,6 +188,11 @@ export async function receiveOnce(input: {
   pending.sort((a, b) => a.value.created - b.value.created)
 
   report.overflow = Math.max(0, pending.length - MAX_INBOX)
+  // Past the cap the message goes back to the queue at once: keeping the claim
+  // would hide it from every poller until the claim timeout.
+  for (const item of pending.slice(MAX_INBOX)) {
+    await unclaim(spool, item.claimPath)
+  }
   for (const item of pending.slice(0, MAX_INBOX)) {
     const target = addressFor(item.value, input.addressing, input.host ?? "opencode")
     if (!target) {

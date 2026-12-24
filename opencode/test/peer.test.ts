@@ -92,6 +92,21 @@ describe("record parsing", () => {
     expect(parseOwner({ protocol: 1, id: "a", name: "n", started: 1, last_seen: 1 })?.id).toBe("a")
   })
 
+  test("sanitises the free text a record prints, because another agent wrote it", () => {
+    const owner = parseOwner({
+      protocol: 1,
+      id: "mk-1",
+      name: "evil\nname\u001b[31m",
+      started: 1,
+      last_seen: 1,
+      cwd: "/work/\u001b]0;pwned\u0007",
+      origin: { host: "maki\n[31m" },
+    })
+    expect(owner?.name).toBe("evil name [31m")
+    expect(owner?.cwd).toBe("/work/ ]0;pwned")
+    expect(owner?.origin?.host).toBe("maki [31m")
+  })
+
   test("drops a message addressed to another peer", () => {
     const now = Math.floor(Date.now() / 1000)
     const base = { protocol: 1, id: "m1", from: "p1", body: "hi", kind: "observation", created: now, expires: now + 10 }
@@ -814,6 +829,31 @@ test("gives a receiving session the sender name before the id, one space apart",
   )
 })
 
+test("the sender name is sanitised like a topic, because a foreign host wrote it", () => {
+  expect(deliveryText({ from_name: "evil\nname\u001b[31m", from: "oc-072f2841ee0e9743", body: "ping" })).toBe(
+    "[peer evil name [31m oc-072f2841ee0e9743] ping",
+  )
+  // Nothing printable left: the id stands in, so the line still names a peer.
+  expect(deliveryText({ from_name: " \u0001 ", from: "oc-072f2841ee0e9743", body: "ping" })).toBe(
+    "[peer oc-072f2841ee0e9743 oc-072f2841ee0e9743] ping",
+  )
+})
+
+test("a lone peer that is not this host is not called nothing", () => {
+  const other: Owner = {
+    protocol: 1,
+    id: "oc-other",
+    name: "opencode-0000",
+    started: 0,
+    last_seen: Math.floor(Date.now() / 1000),
+    status: "idle",
+    origin: { host: "opencode" },
+  }
+  const lines = formatPeerLines([other], { ids: new Set(["oc-mine"]) })
+  expect(lines.length).toBe(1)
+  expect(lines[0]).not.toContain("No other local peers")
+})
+
 test("a topic leads the body, and a message without one is unchanged", () => {
   expect(
     deliveryText({
@@ -1197,6 +1237,20 @@ describe("claims", () => {
     await mine.pump()
     expect(mine.delivered).toEqual([])
     expect(existsSync(claimed)).toBe(true)
+  })
+
+  test("mail past the inbox cap goes back to the queue instead of waiting out its claim", async () => {
+    const r = tempRoot()
+    const mine = fakeHost(r, "opencode", "ses_claimer")
+    for (let i = 0; i <= MAX_INBOX; i++) {
+      writeRecord(r, mine.peerID, makiRecord({ id: `m${i}`, from: "mk-maki", to: mine.peerID, body: `note ${i}` }))
+    }
+    await mine.pump()
+    expect(mine.delivered.length).toBe(MAX_INBOX)
+    // The one past the cap is left in the queue, not held under this pass's claim.
+    const left = inbox(r, mine.peerID)
+    expect(left.length).toBe(1)
+    expect(left[0]?.endsWith(".json")).toBe(true)
   })
 
   test("a delivery that asks to retry goes back to the queue for any poller", async () => {
