@@ -2,6 +2,7 @@
 //! local socket every host on the machine shares.
 
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions, Permissions},
     io,
     os::{
@@ -10,13 +11,18 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    sync::{Mutex, oneshot},
 };
 
 use super::{
@@ -35,6 +41,7 @@ pub const LOCK_NAME: &str = "daemon.lock";
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const READY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where the daemon's socket and lock live. Every host on the machine resolves
 /// the same paths, so they reach the same daemon.
@@ -118,6 +125,71 @@ pub enum Ensure {
     Started,
 }
 
+struct LinkSlot {
+    dialer: String,
+    token: u64,
+    stop: oneshot::Sender<()>,
+}
+
+struct LinkRegistration {
+    token: u64,
+    stopped: oneshot::Receiver<()>,
+}
+
+/// The links this daemon keeps, one per peer node.
+type LinkRegistry = Arc<Mutex<BTreeMap<String, LinkSlot>>>;
+
+fn new_link_registry() -> LinkRegistry {
+    Arc::new(Mutex::new(BTreeMap::new()))
+}
+
+/// Keep one link per peer node.
+///
+/// Both ends of a pair see the same two dialers, so both keep the link dialed
+/// by the smaller node id, whichever end they are on. A fresh link from the
+/// same dialer replaces the old one, so a stuck link never blocks a redial.
+/// Returns the registration of the kept link, or `None` when it is not the
+/// one to keep.
+async fn register_link(links: &LinkRegistry, peer: &str, dialer: &str) -> Option<LinkRegistration> {
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+    let mut map = links.lock().await;
+    if let Some(slot) = map.get(peer)
+        && slot.dialer.as_str() < dialer
+    {
+        return None;
+    }
+    if let Some(slot) = map.remove(peer) {
+        let _ = slot.stop.send(());
+    }
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let (stop, stopped) = oneshot::channel();
+    map.insert(
+        peer.to_owned(),
+        LinkSlot {
+            dialer: dialer.to_owned(),
+            token,
+            stop,
+        },
+    );
+    Some(LinkRegistration { token, stopped })
+}
+
+async fn unregister_link(links: &LinkRegistry, peer: &str, token: u64) {
+    let mut map = links.lock().await;
+    if map.get(peer).is_some_and(|slot| slot.token == token) {
+        map.remove(peer);
+    }
+}
+
+/// A link another one to the same node replaces. Not a failure to report, but
+/// an error so the dial loop backs off instead of retrying at once.
+fn duplicate_link() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "another link to this node is kept",
+    )
+}
+
 /// Start the daemon if no live one answers, then return.
 ///
 /// Safe to race: every caller may spawn a child, but only the one that takes
@@ -159,7 +231,13 @@ pub async fn run(
     signal_ready(ready);
 
     let control = tokio::spawn(control_loop(control, spool.clone(), node.clone()));
-    let links = tokio::spawn(link_loop(links, spool.clone(), node.clone()));
+    let registry = new_link_registry();
+    let links = tokio::spawn(link_loop(
+        links,
+        spool.clone(),
+        node.clone(),
+        registry.clone(),
+    ));
     let mut dialers = Vec::new();
     for seed in config.transport.seeds.clone() {
         dialers.push(tokio::spawn(dial_loop(
@@ -168,6 +246,7 @@ pub async fn run(
             layout.clone(),
             spool.clone(),
             node.clone(),
+            registry.clone(),
         )));
     }
 
@@ -186,10 +265,15 @@ pub async fn status(layout: &Layout) -> Result<String> {
     let mut stream = UnixStream::connect(&layout.socket)
         .await
         .with_context(|| format!("the daemon is not running on {}", layout.socket.display()))?;
-    stream.write_all(b"status\n").await?;
-    let mut reply = [0u8; 256];
-    let n = stream.read(&mut reply).await?;
-    Ok(String::from_utf8_lossy(&reply[..n]).trim_end().to_owned())
+    let reply = tokio::time::timeout(CONTROL_TIMEOUT, async {
+        stream.write_all(b"status\n").await?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await?;
+        Ok::<String, io::Error>(reply)
+    })
+    .await
+    .context("timed out waiting for the daemon status")??;
+    Ok(reply.trim_end().to_owned())
 }
 
 /// Pump stdin and stdout of a remote ssh command to the local daemon.
@@ -205,7 +289,21 @@ pub async fn bridge(layout: &Layout) -> Result<()> {
         let _ = write.shutdown().await;
         copied
     };
-    tokio::try_join!(upstream, tokio::io::copy(&mut read, &mut stdout))?;
+    let downstream = async {
+        let copied = tokio::io::copy(&mut read, &mut stdout).await;
+        let _ = stdout.shutdown().await;
+        copied
+    };
+    tokio::pin!(upstream);
+    tokio::pin!(downstream);
+    let result = tokio::select! {
+        result = &mut upstream => {
+            result?;
+            downstream.await
+        }
+        result = &mut downstream => result,
+    };
+    result?;
     Ok(())
 }
 
@@ -248,17 +346,22 @@ fn signal_ready(ready: Option<RawFd>) {
 
 async fn control_loop(listener: UnixListener, spool: Spool, node: Node) -> io::Result<()> {
     loop {
-        let (mut stream, _) = listener.accept().await?;
+        let (stream, _) = listener.accept().await?;
         let spool = spool.clone();
         let node = node.clone();
         tokio::spawn(async move {
-            let mut buf = [0u8; 64];
-            let Ok(n) = stream.read(&mut buf).await else {
-                return;
+            let mut stream = stream;
+            let mut line = String::new();
+            let read = {
+                let mut reader = BufReader::new(&mut stream);
+                tokio::time::timeout(CONTROL_TIMEOUT, reader.read_line(&mut line)).await
             };
-            let reply = if buf[..n].starts_with(b"ping") {
+            if !matches!(read, Ok(Ok(_))) {
+                return;
+            }
+            let reply = if line.starts_with("ping") {
                 "pong\n".to_owned()
-            } else if buf[..n].starts_with(b"status") {
+            } else if line.starts_with("status") {
                 let now = presence::now_secs();
                 let counts = {
                     let spool = spool.clone();
@@ -286,21 +389,43 @@ async fn control_loop(listener: UnixListener, spool: Spool, node: Node) -> io::R
     }
 }
 
-async fn link_loop(listener: UnixListener, spool: Spool, node: Node) -> io::Result<()> {
+async fn link_loop(
+    listener: UnixListener,
+    spool: Spool,
+    node: Node,
+    links: LinkRegistry,
+) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let spool = spool.clone();
         let node = node.clone();
+        let links = links.clone();
         tokio::spawn(async move {
-            let Ok(mut link) = Link::connect(stream, &node).await else {
+            let Ok(link) = Link::connect(stream, &node).await else {
                 return;
             };
-            let _ = mesh::run(&mut link, &spool, &node, mesh::PRESENCE_PERIOD).await;
+            // An accepted link was dialed by the peer.
+            let peer = link.peer().node.clone();
+            let Some(mut registration) = register_link(&links, &peer, &peer).await else {
+                return;
+            };
+            tokio::select! {
+                _ = &mut registration.stopped => {}
+                _ = mesh::run(link, &spool, &node, mesh::PRESENCE_PERIOD) => {}
+            }
+            unregister_link(&links, &peer, registration.token).await;
         });
     }
 }
 
-async fn dial_loop(seed: String, config: Config, layout: Layout, spool: Spool, node: Node) {
+async fn dial_loop(
+    seed: String,
+    config: Config,
+    layout: Layout,
+    spool: Spool,
+    node: Node,
+    links: LinkRegistry,
+) {
     let mut backoff = Duration::from_secs(1);
     loop {
         let outcome = match ssh::spawn(
@@ -311,8 +436,21 @@ async fn dial_loop(seed: String, config: Config, layout: Layout, spool: Spool, n
         ) {
             Ok((child, io)) => {
                 let outcome = async {
-                    let mut link = Link::connect(io, &node).await?;
-                    mesh::run(&mut link, &spool, &node, mesh::PRESENCE_PERIOD).await
+                    let link = Link::connect(io, &node).await?;
+                    let peer = link.peer().node.clone();
+                    let Some(mut registration) = register_link(&links, &peer, &node.id).await
+                    else {
+                        // The link kept to this node was dialed from the other
+                        // side. An error grows the backoff, so this does not
+                        // dial in a loop while that link lives.
+                        return Err(duplicate_link());
+                    };
+                    let outcome = tokio::select! {
+                        _ = &mut registration.stopped => Err(duplicate_link()),
+                        outcome = mesh::run(link, &spool, &node, mesh::PRESENCE_PERIOD) => outcome,
+                    };
+                    unregister_link(&links, &peer, registration.token).await;
+                    outcome
                 }
                 .await;
                 drop(child);
@@ -399,6 +537,33 @@ mod tests {
         assert!(DaemonLock::try_acquire(&path).unwrap().is_none());
         drop(first);
         assert!(DaemonLock::try_acquire(&path).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn one_link_per_peer_survives_both_sides_dialing() {
+        let links = new_link_registry();
+        let mut kept = register_link(&links, "node-b", "node-a")
+            .await
+            .expect("the first link is kept");
+        // A fresh link from the same dialer replaces the old one, so a stuck
+        // link never blocks a redial.
+        let mut replaced = register_link(&links, "node-b", "node-a")
+            .await
+            .expect("the same dialer replaces the kept link");
+        assert!(matches!(kept.stopped.try_recv(), Ok(())));
+        // A larger dialer id loses, and does not disturb the kept link.
+        assert!(register_link(&links, "node-b", "node-c").await.is_none());
+        assert!(replaced.stopped.try_recv().is_err());
+        // The replaced link's cleanup must not remove the replacement.
+        unregister_link(&links, "node-b", kept.token).await;
+        assert!(register_link(&links, "node-b", "node-c").await.is_none());
+        // A smaller one wins and stops it.
+        let better = register_link(&links, "node-b", "node-0")
+            .await
+            .expect("a smaller dialer wins");
+        assert!(matches!(replaced.stopped.try_recv(), Ok(())));
+        unregister_link(&links, "node-b", better.token).await;
+        assert!(register_link(&links, "node-b", "node-z").await.is_some());
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::{
 use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    sync::mpsc::{Sender, channel},
     time::{self, MissedTickBehavior},
 };
 
@@ -23,33 +24,59 @@ pub const PRESENCE_PERIOD: Duration = Duration::from_secs(2);
 
 const RETRY: Duration = Duration::from_secs(5);
 
-pub async fn run<S>(
-    link: &mut Link<S>,
-    spool: &Spool,
-    node: &Node,
-    period: Duration,
-) -> io::Result<()>
+/// A link that hears nothing for this long is dead, however quiet the
+/// network claims to be.
+const MIN_LIVENESS_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Frames waiting for the writer before new ones are skipped. The reader
+/// keeps running, and skipped presence and messages are retried on the next
+/// tick instead of growing memory without bound.
+const MAX_OUTBOX: usize = 1024;
+
+pub async fn run<S>(link: Link<S>, spool: &Spool, node: &Node, period: Duration) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let source = link.peer().node.clone();
+    let (mut reader, mut writer) = link.into_split();
+    let (outbox, mut inbox) = channel::<Wire>(MAX_OUTBOX);
+    let writer_task = async move {
+        while let Some(wire) = inbox.recv().await {
+            writer.send(&wire).await?;
+        }
+        Ok::<(), io::Error>(())
+    };
+    tokio::pin!(writer_task);
+
     let mut sent: BTreeMap<String, Value> = BTreeMap::new();
-    let mut in_flight: BTreeMap<String, Flight> = BTreeMap::new();
+    let mut in_flight: BTreeMap<(String, String), Flight> = BTreeMap::new();
     let mut ticker = time::interval(period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let liveness_timeout = (period * 10).max(MIN_LIVENESS_TIMEOUT);
+    let mut last_seen = Instant::now();
     loop {
         tokio::select! {
+            result = &mut writer_task => return result,
             _ = ticker.tick() => {
+                if last_seen.elapsed() > liveness_timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the peer link is silent",
+                    ));
+                }
                 let now = presence::now_secs();
                 let current = presence::local_snapshot(spool, node, now)?;
                 let (upsert, remove) = diff(&sent, &current);
-                if !upsert.is_empty() || !remove.is_empty() {
-                    link.send(&Wire::Presence { upsert, remove }).await?;
+                if (!upsert.is_empty() || !remove.is_empty())
+                    && queue(&outbox, Wire::Presence { upsert, remove })
+                {
                     sent = current;
                 }
-                forward(link, spool, &source, &mut in_flight, now).await?;
+                forward(&outbox, spool, &source, &mut in_flight, now)?;
+                let _ = queue(&outbox, Wire::Ping { t: (now * 1000.0) as u64 });
             }
-            frame = link.recv() => {
+            frame = reader.recv() => {
+                last_seen = Instant::now();
                 match frame? {
                     Some(Wire::Presence { upsert, remove }) => {
                         let now = presence::now_secs();
@@ -58,16 +85,24 @@ where
                     }
                     Some(Wire::Message { id, to, remaining_ms, record }) => {
                         let now = presence::now_secs();
+                        // The sender may only fill the inbox of a peer this
+                        // node owns. A misrouted message is not acknowledged,
+                        // so the sender keeps it until it expires.
+                        if !presence::owns_peer(spool, node, &to)? {
+                            continue;
+                        }
                         if delivery::land(spool, &to, &id, remaining_ms, &record, now)? {
-                            link.send(&Wire::Ack { id }).await?;
+                            let _ = queue(&outbox, Wire::Ack { to, id });
                         }
                     }
-                    Some(Wire::Ack { id }) => {
-                        if let Some(flight) = in_flight.remove(&id) {
+                    Some(Wire::Ack { to, id }) => {
+                        if let Some(flight) = in_flight.remove(&(to, id)) {
                             let _ = std::fs::remove_file(flight.path);
                         }
                     }
-                    Some(Wire::Ping { t }) => link.send(&Wire::Pong { t }).await?,
+                    Some(Wire::Ping { t }) => {
+                        let _ = queue(&outbox, Wire::Pong { t });
+                    }
                     Some(Wire::Pong { .. }) => {}
                     Some(Wire::Bye { .. }) | None => return Ok(()),
                     Some(_) => {}
@@ -77,43 +112,53 @@ where
     }
 }
 
+/// Queue one frame for the writer. Returns false when the outbox is full or
+/// the writer has stopped, so the caller can retry later or drop the frame.
+fn queue(outbox: &Sender<Wire>, wire: Wire) -> bool {
+    outbox.try_send(wire).is_ok()
+}
+
 struct Flight {
     path: PathBuf,
     sent: Instant,
 }
 
 /// Send what waits for this peer, retrying unacknowledged messages.
-async fn forward<S>(
-    link: &mut Link<S>,
+fn forward(
+    outbox: &Sender<Wire>,
     spool: &Spool,
     source: &str,
-    in_flight: &mut BTreeMap<String, Flight>,
+    in_flight: &mut BTreeMap<(String, String), Flight>,
     now: f64,
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+) -> io::Result<()> {
     let owned: BTreeSet<String> = presence::owned_by(spool, source, now)?
         .into_keys()
         .collect();
     let pending = delivery::pending_for(spool, &owned, now)?;
-    let waiting: BTreeSet<String> = pending.iter().map(|message| message.id.clone()).collect();
-    in_flight.retain(|id, _| waiting.contains(id));
+    let waiting: BTreeSet<(String, String)> = pending
+        .iter()
+        .map(|message| (message.to.clone(), message.id.clone()))
+        .collect();
+    in_flight.retain(|key, _| waiting.contains(key));
     for message in pending {
-        if let Some(flight) = in_flight.get(&message.id)
+        if let Some(flight) = in_flight.get(&(message.to.clone(), message.id.clone()))
             && flight.sent.elapsed() < RETRY
         {
             continue;
         }
-        link.send(&Wire::Message {
-            id: message.id.clone(),
-            to: message.to,
-            remaining_ms: message.remaining_ms,
-            record: message.record,
-        })
-        .await?;
+        if !queue(
+            outbox,
+            Wire::Message {
+                id: message.id.clone(),
+                to: message.to.clone(),
+                remaining_ms: message.remaining_ms,
+                record: message.record,
+            },
+        ) {
+            break;
+        }
         in_flight.insert(
-            message.id,
+            (message.to, message.id),
             Flight {
                 path: message.path,
                 sent: Instant::now(),
@@ -192,15 +237,10 @@ mod tests {
                 Link::connect(stream_a, &node_a),
                 Link::connect(stream_b, &node_b)
             );
-            let (mut link_a, mut link_b) = (link_a.unwrap(), link_b.unwrap());
+            let (link_a, link_b) = (link_a.unwrap(), link_b.unwrap());
             tokio::join!(
-                run(&mut link_a, &spool_a, &node_a, Duration::from_millis(10)),
-                run(
-                    &mut link_b,
-                    &spool_b_task,
-                    &node_b,
-                    Duration::from_millis(10)
-                ),
+                run(link_a, &spool_a, &node_a, Duration::from_millis(10)),
+                run(link_b, &spool_b_task, &node_b, Duration::from_millis(10)),
             )
         });
 
@@ -250,10 +290,10 @@ mod tests {
                 Link::connect(stream_a, &node_a),
                 Link::connect(stream_b, &node_b)
             );
-            let (mut link_a, mut link_b) = (link_a.unwrap(), link_b.unwrap());
+            let (link_a, link_b) = (link_a.unwrap(), link_b.unwrap());
             tokio::join!(
-                run(&mut link_a, &task_a, &node_a, Duration::from_millis(10)),
-                run(&mut link_b, &task_b, &node_b, Duration::from_millis(10)),
+                run(link_a, &task_a, &node_a, Duration::from_millis(10)),
+                run(link_b, &task_b, &node_b, Duration::from_millis(10)),
             )
         });
 
@@ -283,6 +323,40 @@ mod tests {
         let record = spool_b.read_record(&landed).unwrap();
         assert_eq!(record["body"], json!("hello"));
         assert_eq!(record["origin"]["node"], json!("node-a"));
+    }
+
+    #[tokio::test]
+    async fn in_flight_tracks_each_inbox_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool_a = Spool::new(dir.path().join("a"));
+        spool_a.prepare().unwrap();
+        let now = presence::now_secs();
+        for id in ["mk-a", "mk-b"] {
+            spool_a
+                .write_record(&spool_a.owner_path(id), &owner(id, "node-b", now))
+                .unwrap();
+            spool_a
+                .write_record(
+                    &spool_a.inbox_dir(id).join("m1.json"),
+                    &json!({
+                        "protocol": 1,
+                        "id": "m1",
+                        "from": "mk-x",
+                        "from_name": "maki-x",
+                        "to": id,
+                        "kind": "observation",
+                        "body": "hello",
+                        "created": now,
+                        "expires": now + 300.0
+                    }),
+                )
+                .unwrap();
+        }
+
+        let (outbox, _inbox) = channel::<Wire>(MAX_OUTBOX);
+        let mut in_flight = BTreeMap::new();
+        forward(&outbox, &spool_a, "node-b", &mut in_flight, now).unwrap();
+        assert_eq!(in_flight.len(), 2);
     }
 
     #[test]

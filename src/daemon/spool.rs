@@ -1,8 +1,9 @@
 //! The shared spool directory: where it is and what lives under it.
 
 use std::{
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::Value;
@@ -10,6 +11,12 @@ use serde_json::Value;
 pub const OWNERS_DIR: &str = "owners";
 pub const INBOXES_DIR: &str = "inboxes";
 pub const NODE_FILE: &str = "node.json";
+
+/// The record limits every host enforces. The daemon must not write a record
+/// a host refuses to read, nor read an unbounded file from the spool.
+pub const MAX_BODY_BYTES: usize = 262_144;
+pub const MAX_RECORD_BYTES: usize = MAX_BODY_BYTES + 4096;
+pub const MESSAGE_PROTOCOL: u32 = 1;
 
 /// Resolve the spool root the way every host does.
 ///
@@ -97,9 +104,18 @@ impl Spool {
         };
         let mut paths = Vec::new();
         for entry in entries {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
             let path = entry.path();
-            if entry.file_type()?.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if file_type.is_file() && path.extension().is_some_and(|ext| ext == "json") {
                 paths.push(path);
             }
         }
@@ -120,9 +136,18 @@ impl Spool {
         };
         let mut paths = Vec::new();
         for entry in entries {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
             let path = entry.path();
-            if entry.file_type()?.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if file_type.is_file() && path.extension().is_some_and(|ext| ext == "json") {
                 paths.push(path);
             }
         }
@@ -131,7 +156,23 @@ impl Spool {
     }
 
     pub fn read_record(&self, path: &Path) -> io::Result<Value> {
-        let bytes = std::fs::read(path)?;
+        let file = std::fs::File::open(path)?;
+        if file.metadata()?.len() > MAX_RECORD_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "record is too large",
+            ));
+        }
+        let mut bytes = Vec::new();
+        // Bound the read itself: a file can grow between metadata and read.
+        file.take(MAX_RECORD_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "record is too large",
+            ));
+        }
         serde_json::from_slice(&bytes)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
@@ -141,16 +182,54 @@ impl Spool {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let temp = path.with_extension(format!("{}.{nanos}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec(value)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, path)
+        let bytes = encode_record(value)?;
+        let temp = temp_path(path);
+        let result = std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
     }
+
+    /// Write a record only if nothing is at `path` yet, atomically. Returns
+    /// whether this call wrote it.
+    pub fn write_record_new(&self, path: &Path, value: &Value) -> io::Result<bool> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = encode_record(value)?;
+        let temp = temp_path(path);
+        let result = (|| -> io::Result<bool> {
+            std::fs::write(&temp, &bytes)?;
+            match std::fs::hard_link(&temp, path) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(err) => Err(err),
+            }
+        })();
+        let _ = std::fs::remove_file(&temp);
+        result
+    }
+}
+
+fn encode_record(value: &Value) -> io::Result<Vec<u8>> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// A unique temporary name in the same directory as `path`, so a rename or
+/// hard link is atomic and two writers never share a temporary.
+pub fn temp_path(path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("{}.{seq}.tmp", std::process::id()))
 }
 
 #[cfg(test)]
@@ -165,6 +244,34 @@ mod tests {
             resolve_spool(home, Some(Path::new("/state")), Some(override_dir), true),
             PathBuf::from("/tmp/spool")
         );
+    }
+
+    #[test]
+    fn write_record_new_never_overwrites_and_enforces_the_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path().join("spool"));
+        let path = spool.owner_path("mk-1");
+        assert!(
+            spool
+                .write_record_new(&path, &serde_json::json!({ "id": "first" }))
+                .unwrap()
+        );
+        assert!(
+            !spool
+                .write_record_new(&path, &serde_json::json!({ "id": "second" }))
+                .unwrap()
+        );
+        assert_eq!(
+            spool.read_record(&path).unwrap()["id"],
+            serde_json::json!("first")
+        );
+
+        let big = serde_json::json!({ "body": "x".repeat(MAX_RECORD_BYTES) });
+        let err = spool
+            .write_record_new(&spool.owner_path("mk-2"), &big)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!spool.owner_path("mk-2").exists());
     }
 
     #[test]

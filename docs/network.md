@@ -26,17 +26,18 @@ Tailscale name, or localhost collapses to one node instead of three.
 
 ## Transport
 
-SSH socket forwarding. The daemon runs
+SSH stdio bridge. The daemon dials the peer with
 
 ```
-ssh -N -L <local sock>:<remote daemon sock> <host>
+ssh -T -o BatchMode=yes ... -- <host> maki-peer-daemon bridge
 ```
 
-with a shared control master, then connects to the local forwarded socket as
-if the peer were local. No daemon listens on TCP: sshd is the only inbound
-surface, and SSH supplies authentication and encryption. This follows the
-remote setup in jcode (`docs/SERVER_ARCHITECTURE.md`, "Local client, remote
-server"), which forwards a Unix socket the same way.
+using a shared control master, and speaks length-prefixed JSON frames over the
+SSH channel. The remote command connects to the peer daemon's local link
+socket and pumps stdin and stdout to it. No daemon listens on TCP: sshd is the
+only inbound surface, and SSH supplies authentication and encryption. This
+follows the remote setup in jcode (`docs/SERVER_ARCHITECTURE.md`, "Local
+client, remote server").
 
 ## Discovery
 
@@ -61,21 +62,29 @@ trusted; anything the remote user can do over SSH is already in scope.
 
 Each daemon pushes its local owner records to connected peers. The receiver
 writes them into its own `owners/` directory with `last_seen` stamped from its
-own clock, refreshing about every five seconds inside the fifteen second stale
+own clock, refreshing about every two seconds inside the fifteen second stale
 window, and adds `origin.node`. On a lost connection it stops refreshing, so
 remote peers age out through the existing rule. Clock skew does not affect
 liveness. A local record always wins over a remote record with the same peer
-id.
+id, and an existing remote record wins over a conflicting claim from a
+different node, so one id cannot flip ownership between links.
 
 ## Messages
 
 The daemon watches `inboxes/<peer>/`. For a peer whose presence names another
 node it forwards the record with `remaining_ms = expires - now`, never the
 absolute expiry. The receiver lands it as `expires = now + remaining_ms`, so
-clock skew cancels out. The message id is the file name, which makes a retry
-idempotent. An acknowledgement deletes the sender copy. A message for a peer
-that is unreachable waits until the peer returns or the message expires.
-Messages for local peers are never forwarded.
+clock skew cancels out. It validates the record against what the hosts accept
+and refuses anything they would drop, so the sender keeps it instead of
+receiving an acknowledgement for a lost message. The message id is the file
+name, which makes a retry idempotent. An acknowledgement names the recipient
+and message id and deletes the sender copy. A message for a peer that is
+unreachable waits until the peer returns or the message expires. Messages for
+local peers are never forwarded.
+
+Each link pings its peer every presence period and is dropped when nothing
+arrives for ten periods, so a stuck link is redialed instead of blocking the
+node forever. A fresh link from the same dialer replaces the old one.
 
 ## Delivery guarantees
 
@@ -105,14 +114,12 @@ daemon if needed and exits when the socket answers. Hooks never spawn it.
 [transport]
 ssh = "ssh"
 seeds = ["me@box2", "me@box3"]
-discover = ["ssh-config", "mdns", "tailscale"]
 
 [trust]
 strict = false
-
-[node]
-name = "desk"
 ```
+
+The optional `name` in `<spool>/node.json` is the node's display name.
 
 ## Limits
 

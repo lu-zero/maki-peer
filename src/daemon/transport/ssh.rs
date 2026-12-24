@@ -36,6 +36,12 @@ pub fn command(ssh: &str, host: &str, control: &Path, strict: bool) -> Command {
         .arg("-o")
         .arg(format!("ControlPath={}", control.display()))
         .args(["-o", "ControlPersist=60"])
+        // Notice a link the network dropped silently: without this an idle
+        // mesh link can hang until the next write fails.
+        .args(["-o", "ServerAliveInterval=15"])
+        .args(["-o", "ServerAliveCountMax=3"])
+        // End the options: a host that starts with `-` is a host, not an option.
+        .arg("--")
         .arg(host)
         .arg(REMOTE_COMMAND)
         .arg("bridge");
@@ -113,6 +119,9 @@ mod tests {
         assert!(args.contains(&"BatchMode=yes".to_owned()));
         assert!(args.contains(&"StrictHostKeyChecking=accept-new".to_owned()));
         assert!(args.contains(&"ControlPath=/run/user/1000/maki-peer/cm-%C".to_owned()));
+        assert!(args.contains(&"ServerAliveInterval=15".to_owned()));
+        assert!(args.contains(&"ServerAliveCountMax=3".to_owned()));
+        assert!(args.windows(2).any(|pair| pair == ["--", "me@box2"]));
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["me@box2", "maki-peer-daemon"])

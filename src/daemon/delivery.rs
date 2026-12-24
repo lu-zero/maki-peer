@@ -43,14 +43,20 @@ pub fn pending_for(spool: &Spool, owned: &BTreeSet<String>, now: f64) -> io::Res
             };
             let remaining = expires - now;
             if remaining <= 0.0 {
-                std::fs::remove_file(&path)?;
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
                 continue;
             }
             pending.push(Pending {
                 to: peer.clone(),
                 id: id.to_owned(),
                 path,
-                remaining_ms: (remaining * 1000.0) as u64,
+                // Round up: truncating a sub-millisecond remainder would make
+                // `land` treat a still-live message as expired.
+                remaining_ms: (remaining * 1000.0).ceil() as u64,
                 record,
             });
         }
@@ -72,12 +78,7 @@ pub fn land(
     record: &Value,
     now: f64,
 ) -> io::Result<bool> {
-    if !spool::valid_id(to) || !spool::valid_id(id) {
-        return Ok(false);
-    }
-    if record.get("id").and_then(Value::as_str) != Some(id)
-        || record.get("to").and_then(Value::as_str) != Some(to)
-    {
+    if !spool::valid_id(to) || !spool::valid_id(id) || !valid_record(to, id, record) {
         return Ok(false);
     }
     if remaining_ms == 0 {
@@ -90,8 +91,72 @@ pub fn land(
     }
     let mut record = record.clone();
     record["expires"] = Value::from(now + remaining_ms as f64 / 1000.0);
-    spool.write_record(&path, &record)?;
+    // The rewritten expiry can be longer than the incoming one: refuse rather
+    // than ack a record the hosts would reject, and never fail the link for it.
+    let size = serde_json::to_vec(&record).map_or(usize::MAX, |bytes| bytes.len());
+    if size > spool::MAX_RECORD_BYTES {
+        return Ok(false);
+    }
+    // Never overwrite a record another writer landed there first.
+    spool.write_record_new(&path, &record)?;
     Ok(true)
+}
+
+/// Whether every host will accept this record once it lands.
+///
+/// Acking a record a host refuses to parse loses the message: the sender
+/// deletes its copy as soon as the ack arrives. Validate against the strictest
+/// reader (Maki requires `from_name`, the TS half requires `created` and
+/// `kind`) and keep the serialized size inside the hosts' record cap.
+fn valid_record(to: &str, id: &str, record: &Value) -> bool {
+    if record.get("protocol").and_then(Value::as_f64) != Some(spool::MESSAGE_PROTOCOL as f64) {
+        return false;
+    }
+    if record.get("id").and_then(Value::as_str) != Some(id)
+        || record.get("to").and_then(Value::as_str) != Some(to)
+    {
+        return false;
+    }
+    if !record
+        .get("from")
+        .and_then(Value::as_str)
+        .is_some_and(spool::valid_id)
+    {
+        return false;
+    }
+    if !record.get("from_name").and_then(Value::as_str).is_some() {
+        return false;
+    }
+    let Some(body) = record.get("body").and_then(Value::as_str) else {
+        return false;
+    };
+    if body.len() > spool::MAX_BODY_BYTES {
+        return false;
+    }
+    if !matches!(
+        record.get("kind").and_then(Value::as_str),
+        Some("observation" | "status")
+    ) {
+        return false;
+    }
+    for key in ["created", "expires"] {
+        if !record
+            .get(key)
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite)
+        {
+            return false;
+        }
+    }
+    for key in ["session", "topic"] {
+        if record.get(key).is_some_and(|value| !value.is_string()) {
+            return false;
+        }
+    }
+    if record.get("wake").is_some_and(|value| !value.is_boolean()) {
+        return false;
+    }
+    serde_json::to_vec(record).is_ok_and(|bytes| bytes.len() <= spool::MAX_RECORD_BYTES)
 }
 
 fn claimed(dir: &Path, id: &str) -> io::Result<bool> {
@@ -224,5 +289,45 @@ mod tests {
             .unwrap()
         );
         assert!(!inbox.join("m1.json").exists());
+    }
+
+    #[test]
+    fn land_refuses_a_record_no_host_would_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = spool(dir.path());
+
+        let mut bad_kind = message("mk-b", "m1", 50.0);
+        bad_kind["kind"] = json!("unknown");
+        assert!(!land(&spool, "mk-b", "m1", 5_000, &bad_kind, 1_000.0).unwrap());
+
+        let mut no_created = message("mk-b", "m1", 50.0);
+        no_created.as_object_mut().unwrap().remove("created");
+        assert!(!land(&spool, "mk-b", "m1", 5_000, &no_created, 1_000.0).unwrap());
+
+        let mut oversized = message("mk-b", "m1", 50.0);
+        oversized["body"] = json!("x".repeat(spool::MAX_BODY_BYTES + 1));
+        assert!(!land(&spool, "mk-b", "m1", 5_000, &oversized, 1_000.0).unwrap());
+
+        assert!(!spool.inbox_dir("mk-b").join("m1.json").exists());
+    }
+
+    #[test]
+    fn land_refuses_a_record_that_crosses_the_cap_when_expiry_is_restamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = spool(dir.path());
+        let mut base = message("mk-b", "m1", 50.0);
+        base["body"] = json!("");
+        let base_len = serde_json::to_vec(&base).unwrap().len();
+        let extra = spool::MAX_RECORD_BYTES - 1 - base_len;
+        let body = format!("{}{}", "\u{1}".repeat(extra / 6), "x".repeat(extra % 6));
+        let mut record = base;
+        record["body"] = json!(body);
+        assert_eq!(
+            serde_json::to_vec(&record).unwrap().len(),
+            spool::MAX_RECORD_BYTES - 1
+        );
+        // 1005.0 is two bytes longer than 50.0.
+        assert!(!land(&spool, "mk-b", "m1", 5_000, &record, 1_000.0).unwrap());
+        assert!(!spool.inbox_dir("mk-b").join("m1.json").exists());
     }
 }

@@ -9,6 +9,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
     thread::sleep,
     time::Duration,
 };
@@ -18,6 +19,7 @@ use serde_json::Value;
 use super::spool::NODE_FILE;
 
 const MAX_ID_CHARS: usize = 128;
+const MAX_NAME_CHARS: usize = 64;
 const READ_RETRIES: usize = 20;
 const READ_RETRY_DELAY: Duration = Duration::from_millis(10);
 
@@ -42,17 +44,32 @@ impl Node {
         let name = value
             .get("name")
             .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
+            .and_then(sanitize_name);
         Some(Self { id, name })
     }
 }
 
+/// The display name is free text printed on the status line, so keep it on
+/// one line and bounded.
+fn sanitize_name(name: &str) -> Option<String> {
+    let flat = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let collapsed = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(MAX_NAME_CHARS).collect())
+}
+
 /// Read the node identity, creating it on first use.
 ///
-/// Creation is `create_new`, so a race leaves exactly one winner and every
-/// loser reads the winner's file. A file that exists but has no id yet is
-/// retried briefly, then reported as an error rather than overwritten.
+/// Creation writes a complete temporary file and hard-links it into place, so
+/// a race leaves exactly one winner, every loser reads the winner's file, and
+/// a crash never leaves an empty `node.json` behind. A file that exists but
+/// has no id is retried briefly, then reported as an error rather than
+/// overwritten.
 pub fn load_or_create(spool_root: &Path) -> io::Result<Node> {
     std::fs::create_dir_all(spool_root)?;
     let path = spool_root.join(NODE_FILE);
@@ -63,29 +80,51 @@ pub fn load_or_create(spool_root: &Path) -> io::Result<Node> {
         if attempt == READ_RETRIES {
             break;
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                let node = Node {
-                    id: random_id()?,
-                    name: None,
-                };
-                file.write_all(node.encode().as_bytes())?;
-                file.sync_all()?;
-                return Ok(node);
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => sleep(READ_RETRY_DELAY),
-            Err(err) => return Err(err),
+        let node = Node {
+            id: random_id()?,
+            name: None,
+        };
+        if create_once(&path, &node)? {
+            return Ok(node);
         }
+        sleep(READ_RETRY_DELAY);
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
         format!("{} has no node id", path.display()),
     ))
+}
+
+/// Write a complete identity file and link it into place only if `path` does
+/// not exist yet. Returns whether this caller was the one that created it.
+fn create_once(path: &Path, node: &Node) -> io::Result<bool> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!(".{NODE_FILE}.{}.{seq}.tmp", std::process::id()));
+    let written = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let result = file
+            .write_all(node.encode().as_bytes())
+            .and_then(|()| file.sync_all());
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    })();
+    written
+        .and_then(|()| match std::fs::hard_link(&temp, path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(err),
+        })
+        .inspect(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
 }
 
 fn read(path: &Path) -> io::Result<Option<Node>> {
@@ -97,14 +136,12 @@ fn read(path: &Path) -> io::Result<Option<Node>> {
     Ok(Node::parse(&text))
 }
 
-fn valid_id(id: &str) -> Option<String> {
+pub fn valid_id(id: &str) -> Option<String> {
     let id = id.trim();
-    if id.is_empty() || id.chars().count() > MAX_ID_CHARS {
+    if id.chars().count() > MAX_ID_CHARS || !super::spool::valid_id(id) {
         return None;
     }
-    id.chars()
-        .all(|c| c.is_ascii_graphic())
-        .then(|| id.to_owned())
+    Some(id.to_owned())
 }
 
 fn random_id() -> io::Result<String> {
@@ -149,6 +186,14 @@ mod tests {
                 .unwrap()
                 .contains("node-a")
         );
+    }
+
+    #[test]
+    fn a_display_name_is_one_safe_line() {
+        let node = Node::parse(r#"{"id":"node-a","name":" desk\n\u001b[31m evil "}"#).unwrap();
+        assert_eq!(node.name.as_deref(), Some("desk [31m evil"));
+        let blank = Node::parse(r#"{"id":"node-a","name":"\n\t"}"#).unwrap();
+        assert_eq!(blank.name, None);
     }
 
     #[test]

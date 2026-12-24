@@ -26,6 +26,28 @@ where
     writer.flush().await
 }
 
+/// Parse one frame already buffered. Returns the message and how many bytes
+/// it used, or `None` when more bytes are needed.
+pub fn parse(buffer: &[u8]) -> io::Result<Option<(Wire, usize)>> {
+    if buffer.len() < 4 {
+        return Ok(None);
+    }
+    let length = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+    if length > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame is too large",
+        ));
+    }
+    let end = 4 + length;
+    if buffer.len() < end {
+        return Ok(None);
+    }
+    let wire = serde_json::from_slice(&buffer[4..end])
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(Some((wire, end)))
+}
+
 /// Read one frame. `None` means the other side closed cleanly.
 pub async fn read<R>(reader: &mut R) -> io::Result<Option<Wire>>
 where
@@ -76,6 +98,7 @@ mod tests {
                 record: json!({ "id": "m1" }),
             },
             Wire::Ack {
+                to: "mk-1".to_owned(),
                 id: "m1".to_owned(),
             },
             Wire::Ping { t: 1 },

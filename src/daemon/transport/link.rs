@@ -2,10 +2,10 @@
 
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf, split};
 
 use crate::daemon::{
-    node::Node,
+    node::{Node, valid_id},
     proto::{PROTOCOL_VERSION, Wire},
     transport::frame,
 };
@@ -65,6 +65,17 @@ where
                     .await;
                     return Err(protocol(reason));
                 }
+                let Some(peer) = valid_id(&peer) else {
+                    let reason = "invalid node id";
+                    let _ = frame::write(
+                        &mut stream,
+                        &Wire::Bye {
+                            reason: reason.to_owned(),
+                        },
+                    )
+                    .await;
+                    return Err(protocol(reason));
+                };
                 Hello { node: peer, name }
             }
             Some(Wire::Bye { reason }) => {
@@ -91,6 +102,66 @@ where
 
     pub async fn recv(&mut self) -> io::Result<Option<Wire>> {
         frame::read(&mut self.stream).await
+    }
+
+    /// Split the link so reading keeps going while a large frame is being
+    /// written, which is what keeps two full peers from deadlocking.
+    pub fn into_split(self) -> (LinkReader<S>, LinkWriter<S>) {
+        let (reader, writer) = split(self.stream);
+        (
+            LinkReader {
+                reader,
+                buffer: Vec::new(),
+            },
+            LinkWriter { writer },
+        )
+    }
+}
+
+pub struct LinkReader<S> {
+    reader: ReadHalf<S>,
+    buffer: Vec<u8>,
+}
+
+impl<S> LinkReader<S>
+where
+    S: AsyncRead + Unpin,
+{
+    /// Read one frame. Bytes already read are kept in the buffer, so this
+    /// future can be cancelled by `select!` and resumed without losing them.
+    pub async fn recv(&mut self) -> io::Result<Option<Wire>> {
+        loop {
+            if let Some((wire, used)) = frame::parse(&self.buffer)? {
+                self.buffer.drain(..used);
+                return Ok(Some(wire));
+            }
+            let mut chunk = [0u8; 8192];
+            let read = self.reader.read(&mut chunk).await?;
+            if read == 0 {
+                return if self.buffer.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "closed in the middle of a frame",
+                    ))
+                };
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+}
+
+pub struct LinkWriter<S> {
+    writer: WriteHalf<S>,
+}
+
+impl<S> LinkWriter<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    pub async fn send(&mut self, wire: &Wire) -> io::Result<()> {
+        frame::write(&mut self.writer, wire).await
     }
 }
 
@@ -157,5 +228,55 @@ mod tests {
         let (a, b) = tokio::join!(Link::connect(a, &node_a), Link::connect(b, &node_a));
         assert!(a.is_err());
         assert!(b.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_partial_frame_survives_a_cancelled_read() {
+        use tokio::io::AsyncWriteExt;
+        let (ours, mut theirs) = duplex(64);
+        let link = Link {
+            stream: ours,
+            peer: Hello {
+                node: "node-b".to_owned(),
+                name: None,
+            },
+        };
+        let (mut reader, _writer) = link.into_split();
+        let body = serde_json::to_vec(&Wire::Ping { t: 7 }).unwrap();
+        let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(&body);
+        theirs.write_all(&bytes[..6]).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), reader.recv())
+                .await
+                .is_err()
+        );
+        theirs.write_all(&bytes[6..]).await.unwrap();
+        assert_eq!(reader.recv().await.unwrap(), Some(Wire::Ping { t: 7 }));
+    }
+
+    #[tokio::test]
+    async fn a_bad_node_id_is_refused() {
+        let (mut remote, local) = duplex(4096);
+        frame::write(
+            &mut remote,
+            &Wire::Hello {
+                proto: PROTOCOL_VERSION,
+                node: "../node-b".to_owned(),
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+        let err = Link::connect(local, &node("node-a")).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(
+            frame::read(&mut remote).await.unwrap(),
+            Some(Wire::Hello { .. })
+        ));
+        assert!(matches!(
+            frame::read(&mut remote).await.unwrap(),
+            Some(Wire::Bye { .. })
+        ));
     }
 }

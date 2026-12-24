@@ -108,9 +108,19 @@ fn collect(
         Err(err) => return Err(err),
     };
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
         let path = entry.path();
-        let file_type = entry.file_type()?;
+        // An entry can vanish between readdir and stat; skip it rather than
+        // aborting the whole scan.
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
         if nested && file_type.is_dir() {
             collect(&path, kind, false, out)?;
             continue;
@@ -118,7 +128,11 @@ fn collect(
         if !file_type.is_file() || path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let metadata = entry.metadata()?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
         out.insert(path, (kind, metadata.modified()?, metadata.len()));
     }
     Ok(())

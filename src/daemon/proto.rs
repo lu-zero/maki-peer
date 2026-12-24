@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -24,7 +24,10 @@ pub enum Wire {
         remaining_ms: u64,
         record: Value,
     },
+    /// Acknowledges one message in one recipient's inbox. Message ids are
+    /// unique per inbox, not across the whole spool.
     Ack {
+        to: String,
         id: String,
     },
     Ping {
