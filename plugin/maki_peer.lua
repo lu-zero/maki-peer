@@ -1,3 +1,6 @@
+local ListPicker = require("maki.list_picker")
+local TextInput = require("maki.text_input")
+
 local POLL_MS = 500
 local OWNER_REFRESH_TICKS = 4
 local MAX_INBOX = 100
@@ -1555,6 +1558,147 @@ local function show_peers()
   win:close()
 end
 
+local function peer_picker_items(peers, mine)
+  local widths = abbreviate_ids(peers)
+  local targets = {}
+  local function rank(peer)
+    if peer.status == "working" then
+      return 0
+    elseif peer.status == "needs_input" then
+      return 1
+    end
+    return 2
+  end
+  for _, peer in ipairs(peers) do
+    if peer.id ~= mine.id then
+      targets[#targets + 1] = peer
+    end
+  end
+  table.sort(targets, function(a, b)
+    local ra, rb = rank(a), rank(b)
+    if ra ~= rb then
+      return ra < rb
+    end
+    return a.id < b.id
+  end)
+  local items = {}
+  for _, peer in ipairs(targets) do
+    local short = peer.id:sub(1, widths[peer.id] or #peer.id)
+    items[#items + 1] = {
+      id = peer.id,
+      peer = peer,
+      label = string.format("%s  %s  %s", short, peer.name or peer.id, float_title(peer) or "-"),
+      detail = string.format("%s  %s  %s  %s", peer.status or "idle", host_of(peer), peer.model or "-", list_cwd(peer)),
+    }
+  end
+  return items
+end
+
+local function pick_peer(self_session_id)
+  local mine, self_err = ensure_session(self_session_id)
+  if not mine then
+    return nil, self_err
+  end
+  local peers, list_err = list_peers()
+  if not peers then
+    return nil, list_err
+  end
+  local items = peer_picker_items(peers, mine)
+  if #items == 0 then
+    return nil, "No other local peers are registered."
+  end
+  local active = 0
+  for _, item in ipairs(items) do
+    if item.peer.status ~= "idle" then
+      active = active + 1
+    end
+  end
+  local event = ListPicker.open(items, {
+    title = string.format(" Peers (%d): %d active, %d idle ", #items, active, #items - active),
+    key = function(item)
+      return item.id
+    end,
+    footer = { { "Enter", "message" }, { "Esc", "cancel" } },
+  })
+  if not event or event.type ~= "choice" then
+    return nil
+  end
+  return event.item.peer
+end
+
+local function compose_peer_message(peer)
+  local input = TextInput.new()
+  local buf = maki.ui.buf()
+  local terminal = maki.ui.terminal_size()
+  local cols = math.max(20, terminal.cols or 80)
+  local width = math.min(PEER_WINDOW_MAX_WIDTH, cols - PEER_WINDOW_MARGIN)
+  local win = maki.ui.open_win(buf, {
+    title = " Message " .. (float_title(peer) or peer.name or peer.id) .. " ",
+    width = width,
+    height = 3,
+    border = "rounded",
+    focus = true,
+    footer = { { "Enter", "send" }, { "Esc", "cancel" } },
+  })
+  local function draw()
+    local rendered = input:render("❯ ", 2, math.max(1, win.width - 2))
+    win:set_config({ height = math.max(1, #rendered.lines) + 2 })
+    buf:set_lines(rendered.lines)
+    win:set_cursor(rendered.cursor_row)
+  end
+  draw()
+  while true do
+    local ev = win:recv()
+    if not ev or ev.type == "close" then
+      win:close()
+      return nil
+    end
+    if ev.type == "paste" then
+      input:insert_text(ev.text)
+      draw()
+    elseif ev.type == "resize" then
+      draw()
+    elseif ev.type == "key" then
+      if ev.key == "<Esc>" or ev.key == "<C-c>" then
+        win:close()
+        return nil
+      elseif ev.key == "<CR>" then
+        local body = input:value()
+        win:close()
+        return body
+      else
+        input:handle_key(ev.key)
+        draw()
+      end
+    end
+  end
+end
+
+local function open_peer_picker(self_session_id)
+  local peer, pick_err = pick_peer(self_session_id)
+  if not peer then
+    if pick_err then
+      maki.notify(pick_err, "info", { title = "peer" })
+    end
+    return
+  end
+  local body = compose_peer_message(peer)
+  if not body then
+    return
+  end
+  body = body:match("^%s*(.-)%s*$")
+  if body == "" then
+    maki.notify("A peer message needs a body.", "warn", { title = "peer" })
+    return
+  end
+  local receipt, err = send_message(peer.id, body, { session = peer.session_id }, self_session_id)
+  if not receipt then
+    maki.notify("Could not send peer message: " .. (err or "unknown error"), "error", { title = "peer" })
+    return
+  end
+  maki.notify("Queued peer message " .. receipt.id .. " for " .. receipt.peer_id .. ".", "info", { title = "peer" })
+end
+
 local function start_peer(launcher, prompt, model, self_session_id)
   if type(prompt) ~= "string" or prompt:match("^%s*$") then
     return nil, "a non-blank prompt is required"
@@ -1790,17 +1934,23 @@ maki.api.register_tool({
 
 maki.api.register_command({
   name = "/peer",
-  description = "List local Maki and OpenCode peers, or manage peer messages. A broadcast from here reaches every peer on the machine, so prefer send to one named peer.",
+  description = "Pick a live peer and send it a message, list peers, or manage peer messages. A broadcast from here reaches every peer on the machine, so prefer send to one named peer.",
   nargs = "*",
   handler = function(opts)
     local args = opts.args or ""
     local subcommand, rest = args:match("^(%S+)%s*(.*)$")
     if not subcommand then
-      show_peers()
+      open_peer_picker(current_session())
       return
     end
     if subcommand == "list" then
       show_peers()
+    elseif subcommand == "help" then
+      maki.notify(
+        "Usage: /peer [list|send <peer> <message>|spawn [--model <provider/model-id>] [tmux] <prompt>|wake [off|<count>]]",
+        "info",
+        { title = "peer" }
+      )
     elseif subcommand == "send" then
       local peer, message = rest:match("^(%S+)%s+(.+)$")
       if not peer then

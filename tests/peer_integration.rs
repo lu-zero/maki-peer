@@ -10,7 +10,8 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{SessionMailbox, SpanStyle};
 use maki_lua::test_support::fire_autocmd;
 use maki_lua::{
-    ChatItemStatus, ModelRequest, PluginHost, PluginPermissions, SessionRequest, UiAction, UiReply,
+    ChatItemStatus, Key, ModelRequest, PluginHost, PluginPermissions, SessionRequest, UiAction,
+    UiReply, WinEvent,
 };
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::json;
@@ -348,8 +349,12 @@ fn peer_command_opens_a_list_window() {
     let forward = serve_ui_actions(ui_actions(&mut host), SESSION_TITLE);
     exec_tool(&registry, "peer_list", json!({})).unwrap();
 
-    host.event_handle()
-        .run_command(Arc::from(PLUGIN_NAME), Arc::from("/peer"), String::new(), 0);
+    host.event_handle().run_command(
+        Arc::from(PLUGIN_NAME),
+        Arc::from("/peer"),
+        "list".to_owned(),
+        0,
+    );
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -385,6 +390,136 @@ fn peer_command_opens_a_list_window() {
         break;
     }
 
+    drop(host);
+}
+
+#[test]
+fn peer_command_picks_a_peer_and_sends_a_message() {
+    let (_temp, state) = common::isolated_state();
+    let (registry, mut host) = plugin_host(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let forward = serve_ui_actions(ui_actions(&mut host), SESSION_TITLE);
+    exec_tool(&registry, "peer_list", json!({})).unwrap();
+    write_owner(
+        &state,
+        &owner_record(
+            "oc-target0001",
+            "opencode-target",
+            1,
+            Some("/work/target"),
+            Some("zai/glm-5"),
+        ),
+    );
+
+    let recv_win = |forward: &mpsc::Receiver<UiAction>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let action = forward
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the /peer command should open a window");
+            if let UiAction::OpenWin {
+                buf,
+                config,
+                event_tx,
+                cmd_rx,
+                ..
+            } = action
+            {
+                return (buf, config, event_tx, cmd_rx);
+            }
+        }
+    };
+
+    host.event_handle()
+        .run_command(Arc::from(PLUGIN_NAME), Arc::from("/peer"), String::new(), 0);
+    let (buf, config, event_tx, cmd_rx) = recv_win(&forward);
+    let _picker_cmd_rx = cmd_rx;
+    let title = config.title.clone();
+    assert!(title.contains("Peers (1)"), "picker title: {title:?}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut text = String::new();
+    while Instant::now() < deadline && text.is_empty() {
+        text = buf
+            .read()
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.text.as_str())
+            .collect();
+        if text.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(text.contains("opencode-target"), "picker rows: {text}");
+    assert!(text.contains("oc-t"), "picker rows: {text}");
+
+    event_tx
+        .send(WinEvent::Key {
+            key: Key::parse("<CR>").unwrap(),
+        })
+        .unwrap();
+    let (buf, config, event_tx, cmd_rx) = recv_win(&forward);
+    let _composer_cmd_rx = cmd_rx;
+    let title = config.title.clone();
+    assert!(title.contains("Message"), "composer title: {title:?}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut composer_text = String::new();
+    while Instant::now() < deadline && composer_text.is_empty() {
+        composer_text = buf
+            .read()
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.text.as_str())
+            .collect();
+        if composer_text.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        composer_text.contains('❯'),
+        "composer prompt: {composer_text:?}"
+    );
+    assert!(
+        buf.read()
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.style == SpanStyle::Named("cursor".to_owned())),
+        "the composer should show the text cursor"
+    );
+
+    for ch in "hello".chars() {
+        event_tx
+            .send(WinEvent::Key {
+                key: Key::parse(&ch.to_string()).unwrap(),
+            })
+            .unwrap();
+    }
+    event_tx
+        .send(WinEvent::Key {
+            key: Key::parse("<CR>").unwrap(),
+        })
+        .unwrap();
+
+    let inbox = state.join("peers/inboxes/oc-target0001");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut queued = None;
+    while Instant::now() < deadline && queued.is_none() {
+        if let Ok(entries) = fs::read_dir(&inbox) {
+            for entry in entries.flatten() {
+                if entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+                    && let Ok(text) = fs::read_to_string(entry.path())
+                {
+                    queued = Some(text);
+                }
+            }
+        }
+        if queued.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let queued = queued.expect("the picked peer should receive a message");
+    let value: serde_json::Value = serde_json::from_str(&queued).unwrap();
+    assert_eq!(value["to"], json!("oc-target0001"));
+    assert_eq!(value["body"], json!("hello"));
+    assert_eq!(value["kind"], json!("observation"));
     drop(host);
 }
 
@@ -426,8 +561,12 @@ fn peer_window_uses_styled_columns() {
         &owner_record("oc-c", "opencode-c", 1, Some("/work/c"), Some("zai/glm-5")),
     );
 
-    host.event_handle()
-        .run_command(Arc::from(PLUGIN_NAME), Arc::from("/peer"), String::new(), 0);
+    host.event_handle().run_command(
+        Arc::from(PLUGIN_NAME),
+        Arc::from("/peer"),
+        "list".to_owned(),
+        0,
+    );
     let action = forward
         .recv_timeout(Duration::from_secs(5))
         .expect("the /peer command should open a list window");
@@ -501,8 +640,12 @@ fn the_peer_window_shows_the_full_title() {
         "the tool keeps its short title: {tool}"
     );
 
-    host.event_handle()
-        .run_command(Arc::from(PLUGIN_NAME), Arc::from("/peer"), String::new(), 0);
+    host.event_handle().run_command(
+        Arc::from(PLUGIN_NAME),
+        Arc::from("/peer"),
+        "list".to_owned(),
+        0,
+    );
     let action = forward
         .recv_timeout(Duration::from_secs(5))
         .expect("the /peer command should open a list window");

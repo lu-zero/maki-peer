@@ -16,8 +16,9 @@ unique among the listed peers.
 The id is what the send tools take. The directory and title help pick the
 right peer when several agents work on the same project. `peer_cwd` returns the
 same directories as JSON keyed by the full id, with `null` for a peer that
-reports none. `/peer` shows the same list in a dialog on Maki and, with its TUI
-part installed, on OpenCode. Neither one starts a model turn.
+reports none. `/peer` opens a picker of the same peers on Maki and, with its TUI
+part installed, on OpenCode; `/peer list` shows the list on Maki. Neither one
+starts a model turn.
 
 ## Send one finding to one agent
 

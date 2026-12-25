@@ -62,7 +62,8 @@ placed there is granted what `plugin.toml` asks for. There is no separate
 `peer` permission. `session_write` covers `maki.session.notify`.
 
 Tools: `peer_list`, `peer_cwd`, `peer_send`, `peer_broadcast`, `peer_spawn`, `peer_set_wake_after`. `/peer`
-lists peers, and it can send or spawn. `/peer wake <count>` makes this host wake a
+opens a picker of live peers and sends a message to the chosen one, `/peer list`
+shows the list, and it can also send or spawn. `/peer wake <count>` makes this host wake a
 session once more than <count> peer messages sit unread in it (`/peer wake off`
 restores waking only on messages that set `wake`); `/peer wake` shows the current
 threshold.
@@ -137,12 +138,15 @@ The short names in the table are the tool names. Grok prefixes them with
 `peer__`, Vibe with `mcp_peer.`, and Claude Code with
 `mcp__plugin_maki-peer_peer__`.
 
-`/peer` lists peers on Maki and on OpenCode, where the installer registers the
-TUI half. On Maki it also sends and spawns. `peer_spawn` exists only on Maki
-and starts a detached `tmux` session. The model spec is `provider/model-id`.
+`/peer` opens a picker of live peers and sends an observation to the selected
+one on Maki and on OpenCode, where the installer registers the TUI half.
+`/peer list` shows the list on Maki. On Maki `/peer` also sends and spawns.
+`peer_spawn` exists only on Maki and starts a detached `tmux` session. The model
+spec is `provider/model-id`.
 
 ```text
 /peer
+/peer list
 /peer send <peer-id> I found a relevant edge case
 /peer spawn tmux Investigate the failing integration test
 ```
