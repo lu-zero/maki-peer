@@ -10,9 +10,11 @@ const DESCRIPTION =
   "Coordinate peer agents across Maki, OpenCode, Grok, Vibe and Claude Code through linked git worktrees. Use when the user asks for a roll call of peers, wants a coordination protocol for agents, is about to dispatch or retask a peer, suspects a peer stalled or vanished, finds peers reviewing work that already landed, or wants stale agent worktrees and branches cleaned up after merges.";
 
 const config = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"));
+const agentsSkills = join(process.env.AGENTS_HOME || join(homedir(), ".agents"), "skills");
 
 // The plugin hosts ship their skill directory. Maki and OpenCode have no
-// package-provided skill discovery, so their copies are install sources.
+// package-provided skill discovery, so their copies are install sources. The
+// agents copy is the shared cross-tool one at ~/.agents/skills.
 const harnesses = [
   {
     name: "maki",
@@ -26,6 +28,14 @@ const harnesses = [
     name: "opencode",
     target: "skills/install/opencode",
     install: join(config, "opencode", "skills"),
+    list: "peer_list",
+    send: "peer_send",
+    broadcast: "peer_broadcast",
+  },
+  {
+    name: "agents",
+    target: "skills/install/agents",
+    install: agentsSkills,
     list: "peer_list",
     send: "peer_send",
     broadcast: "peer_broadcast",

@@ -18,7 +18,7 @@ skills:
 skills-check:
     bun skills/assemble.ts --check
 
-# Copy the Maki and OpenCode skills into the personal config directories.
+# Copy the per-host skills and the shared ~/.agents/skills copy into place.
 install-skills:
     bun skills/assemble.ts --install
 
