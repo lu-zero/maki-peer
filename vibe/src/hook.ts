@@ -1,9 +1,9 @@
 import { takeMail } from "./deliver.ts"
-import { sessionIdFromPluginData } from "./identity.ts"
+import { isSessionId, sessionIdFromPluginData } from "./identity.ts"
 import { spoolRootFromEnv } from "./paths.ts"
 import { publish } from "./presence.ts"
 import { Spool } from "./shared/spool.ts"
-import { updateState, withStateLock } from "./state.ts"
+import { aggregateState, installState, updateSessionState, withStateLock } from "./state.ts"
 
 export type HookPaths = { spoolRoot: string; pluginData?: string }
 
@@ -35,13 +35,20 @@ export async function handleHook(event: unknown, paths: HookPaths): Promise<stri
 
   return withStateLock(pluginData, async () => {
     const cwd = text(body.cwd)
-    const state = await updateState(pluginData, sessionId, {
+    // Per-session state keyed by Vibe's session id; the install key stands in
+    // when the payload names none. Presence still publishes under the install
+    // identity, aggregated across the install's sessions.
+    const claimed = text(body.session_id)
+    const sid = claimed && isSessionId(claimed) ? claimed : sessionId
+    const state = await updateSessionState(pluginData, sid, {
       busy: name !== "post_agent",
       ...(cwd ? { cwd } : {}),
     })
     if (!state) return ""
+    await installState(pluginData, sessionId)
     const spool = new Spool(paths.spoolRoot)
-    await publish(spool, state)
+    const view = await aggregateState(pluginData, sessionId)
+    if (view) await publish(spool, view)
     if (name !== "post_tool" && name !== "pre_agent") return ""
     return takeMail(spool, sessionId)
   })

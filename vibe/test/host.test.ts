@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { utimes } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Writable } from "node:stream"
@@ -11,6 +12,7 @@ import { handleHook } from "../src/hook.ts"
 import { serve } from "../src/mcp.ts"
 import { peerIdOf } from "../src/presence.ts"
 import { messageRecord } from "../src/shared/peer.ts"
+import { aggregateState, GC_AFTER_SECONDS } from "../src/state.ts"
 import { parseOwner } from "../src/shared/protocol.ts"
 import { Spool } from "../src/shared/spool.ts"
 import { loadState } from "../src/state.ts"
@@ -97,6 +99,38 @@ describe("presence", () => {
     const working = await ownerOf(box.spool, box.sessionId)
     expect(working?.status).toBe("working")
     expect(working?.cwd).toBe("/work/app")
+  })
+
+  test("busy aggregates across sessions and cwd follows the most recent", async () => {
+    const box = layout()
+    const paths = { spoolRoot: box.spoolRoot, pluginData: box.pluginData }
+    await handleHook(event("pre_tool", "c71d6bc9-0000-4000-8000-000000000001", "/work/a"), paths)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await handleHook(event("pre_tool", "c71d6bc9-0000-4000-8000-000000000002", "/work/b"), paths)
+    const both = await ownerOf(box.spool, box.sessionId)
+    expect(both?.status).toBe("working")
+    expect(both?.cwd).toBe("/work/b")
+    await handleHook(event("post_agent", "c71d6bc9-0000-4000-8000-000000000002", "/work/b"), paths)
+    const one = await ownerOf(box.spool, box.sessionId)
+    expect(one?.status).toBe("working")
+    // The one still-working session owns the reported directory now.
+    expect(one?.cwd).toBe("/work/a")
+    await handleHook(event("post_agent", "c71d6bc9-0000-4000-8000-000000000001", "/work/a"), paths)
+    expect((await ownerOf(box.spool, box.sessionId))?.status).toBe("idle")
+  })
+
+  test("a stale session stops counting and an ancient one is dropped", async () => {
+    const box = layout()
+    const paths = { spoolRoot: box.spoolRoot, pluginData: box.pluginData }
+    const dead = "c71d6bc9-0000-4000-8000-000000000003"
+    await handleHook(event("pre_tool", dead, "/work/dead"), paths)
+    await handleHook(event("post_agent", box.sessionId, "/work/live"), paths)
+    // Backdate the crashed session past both windows: silent, then gone.
+    const old = new Date(Date.now() - (GC_AFTER_SECONDS + 60) * 1000)
+    await utimes(join(box.pluginData, `state-${dead}.json`), old, old)
+    const view = await aggregateState(box.pluginData, box.sessionId)
+    expect(view?.busy).toBe(false)
+    expect(view?.cwd).toBe("/work/live")
   })
 
   test("the server publishes while it runs and removes the record when stdin closes", async () => {

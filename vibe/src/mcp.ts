@@ -4,7 +4,7 @@ import { spoolRootFromEnv } from "./paths.ts"
 import { publish, unpublish } from "./presence.ts"
 import { OWNER_REFRESH_MS } from "./shared/protocol.ts"
 import { Spool } from "./shared/spool.ts"
-import { updateState, withStateLock } from "./state.ts"
+import { aggregateState, installState, withStateLock } from "./state.ts"
 import { callTool } from "./tools.ts"
 
 const TOOLS = [
@@ -143,7 +143,8 @@ export async function serve(
       const id = sessionId
       await withStateLock(pluginData, async () => {
         if (closed) return
-        const state = await updateState(pluginData, id, {})
+        await installState(pluginData, id)
+        const state = await aggregateState(pluginData, id)
         if (state && !closed) await publish(spool, state)
       })
     })

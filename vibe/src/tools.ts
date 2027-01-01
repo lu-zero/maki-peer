@@ -15,7 +15,7 @@ import { encodeBody } from "./shared/receive.ts"
 import { Spool } from "./shared/spool.ts"
 import { ID_PREFIX, LABEL, ORIGIN_HOST, sessionIdFromPluginData } from "./identity.ts"
 import { peerIdOf, publish } from "./presence.ts"
-import { updateState, withStateLock, type SessionState } from "./state.ts"
+import { aggregateState, installState, withStateLock, type SessionState } from "./state.ts"
 
 export type ToolResult = { text: string; error: boolean }
 
@@ -28,7 +28,8 @@ async function actor(spool: Spool, pluginData: string | undefined): Promise<Sess
   const sessionId = sessionIdFromPluginData(pluginData)
   if (!sessionId) return undefined
   return withStateLock(pluginData, async () => {
-    const state = await updateState(pluginData, sessionId, {})
+    await installState(pluginData, sessionId)
+    const state = await aggregateState(pluginData, sessionId)
     if (!state) return undefined
     await publish(spool, state)
     return state
