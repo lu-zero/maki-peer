@@ -52,14 +52,19 @@ describe("session identity", () => {
     expect(sessionIdFromPluginData(join(box.root, "plugin-data", "maki-peer"))).toBeUndefined()
   })
 
-  test("a hook for a different session does nothing", async () => {
+  test("a hook payload naming another session still claims", async () => {
+    // The payload carries Vibe's session id, a different namespace than the
+    // PLUGIN_DATA segment (the install key on current Vibes). The claim is
+    // keyed by the segment alone, like the MCP side.
     const box = layout()
-    const reply = await handleHook(event("pre_tool", "other-session", "/work"), {
+    const reply = await handleHook(event("pre_tool", "c71d6bc9-4a2e-4d0f-9f61-0c5b7e8d9a01", "/work"), {
       spoolRoot: box.spoolRoot,
       pluginData: box.pluginData,
     })
     expect(reply).toBe("")
-    expect(await ownerOf(box.spool, box.sessionId)).toBeUndefined()
+    const working = await ownerOf(box.spool, box.sessionId)
+    expect(working?.status).toBe("working")
+    expect(working?.cwd).toBe("/work")
   })
 })
 

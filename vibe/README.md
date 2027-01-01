@@ -16,7 +16,9 @@ be on `PATH`, or at `~/.bun/bin/bun`. Delivery at a turn start uses the
 
 One peer is registered per Vibe session, including a child session. The peer
 id starts with `vb-` and the name is `vibe-` plus eight hex of that id. The
-id is a hash of the Vibe session id, so a resume keeps the same address.
+id is a hash of the segment Vibe keys the plugin data by (the install key:
+the sha256 of the install path, truncated), so restarts and resumes keep
+the same address.
 
 ## Install
 

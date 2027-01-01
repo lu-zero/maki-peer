@@ -1,5 +1,5 @@
 import { takeMail } from "./deliver.ts"
-import { sessionForHook } from "./identity.ts"
+import { sessionIdFromPluginData } from "./identity.ts"
 import { spoolRootFromEnv } from "./paths.ts"
 import { publish } from "./presence.ts"
 import { Spool } from "./shared/spool.ts"
@@ -28,10 +28,10 @@ function text(value: unknown): string | undefined {
 export async function handleHook(event: unknown, paths: HookPaths): Promise<string> {
   const body = record(event)
   const name = text(body.hook_event_name)
-  const sessionId = sessionForHook(paths.pluginData, text(body.session_id))
-  if (!sessionId || !paths.pluginData) return ""
-  if (name !== "pre_agent" && name !== "pre_tool" && name !== "post_tool" && name !== "post_agent") return ""
   const pluginData = paths.pluginData
+  const sessionId = pluginData ? sessionIdFromPluginData(pluginData) : undefined
+  if (!pluginData || !sessionId) return ""
+  if (name !== "pre_agent" && name !== "pre_tool" && name !== "post_tool" && name !== "post_agent") return ""
 
   return withStateLock(pluginData, async () => {
     const cwd = text(body.cwd)
